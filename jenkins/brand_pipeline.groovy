@@ -6,6 +6,8 @@ def runBrand(String fixedScope) {
     'providerdom',
     'rtk',
     't2',
+    'mts_gpon_ab',
+    'mts_home_online_ab',
   ] as Set
   def telegramCredId = productionTelegramScopes.contains(fixedScope)
     ? 'telegram_proxy_global_test'
