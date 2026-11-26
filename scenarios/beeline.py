@@ -126,6 +126,97 @@ def _is_beeline_runtime_url(url: str) -> bool:
     )
 
 
+BEELINE_INTERNET_AB_HOST = "beeline-internet.online"
+BEELINE_NEXT_STORAGE_KEY = "landing-yandex-events:v1"
+BEELINE_DEBUG_QUERY = "_ym_debug=1"
+
+
+def _is_beeline_internet_ab_url(url: str) -> bool:
+    host = (urlsplit(url or "").hostname or "").lower().rstrip(".")
+    return host == BEELINE_INTERNET_AB_HOST
+
+
+def _with_beeline_debug_query(url: str) -> str:
+    parsed = urlsplit(url or "")
+    query = parsed.query
+    if "_ym_debug=" not in query:
+        query = f"{query}&{BEELINE_DEBUG_QUERY}" if query else BEELINE_DEBUG_QUERY
+    return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, query, parsed.fragment))
+
+
+def detect_beeline_internet_version(page: Page, base_url: str) -> str | None:
+    """Detect Beeline Internet AB version before running form checks.
+
+    The debug URL exposes ``site_version`` in the browser console.  The Next
+    variant also leaves ``landing-yandex-events:v1`` in localStorage.  A Next
+    result is intentionally skipped: it is outside the current locator scope
+    and must not make the Jenkins test red.
+    """
+    if not _is_beeline_internet_ab_url(base_url):
+        return None
+
+    debug_url = _with_beeline_debug_query(base_url)
+    site_label = base_url.replace("https://", "").replace("http://", "").strip("/")
+    ok, is_critical, nav_reason = safe_goto(page, debug_url)
+    if not ok:
+        reason = f"не удалось открыть debug URL {debug_url} | {nav_reason}"
+        if is_critical:
+            skip_site_due_unavailability(site_label, "version", "Определение AB-версии Beeline", reason, page)
+        send_step_alert(site_label, "version", "Определение AB-версии Beeline", reason, page)
+        pytest.fail(f"[{site_label}] {reason}")
+
+    console_version = ""
+    for _ in range(5):
+        console_version = str(
+            getattr(page, "_console_site_version", None)
+            or getattr(page, "_mts_console_site_version", None)
+            or ""
+        ).strip()
+        if console_version:
+            break
+        page.wait_for_timeout(300)
+
+    try:
+        storage_marker = bool(page.evaluate(
+            "key => window.localStorage.getItem(key) !== null",
+            BEELINE_NEXT_STORAGE_KEY,
+        ))
+    except Exception as exc:
+        storage_marker = False
+        print(f"  [VERSION] Beeline localStorage read failed: {exc}")
+
+    normalized_version = console_version.lower()
+    is_next = normalized_version == "next" or storage_marker
+    detected = "Next" if is_next else (console_version or "Unknown")
+    print(
+        f"  [VERSION] Beeline Internet: {detected} "
+        f"(console={console_version or 'none'}, localStorage={'present' if storage_marker else 'absent'})"
+    )
+    allure.dynamic.parameter("site_version", detected)
+    allure.attach(
+        f"debug_url={debug_url}\nconsole_site_version={console_version or 'none'}\n"
+        f"localStorage[{BEELINE_NEXT_STORAGE_KEY}]={'present' if storage_marker else 'absent'}\n"
+        f"decision={'skip' if is_next else 'continue'}",
+        name="Beeline AB version detection",
+        attachment_type=allure.attachment_type.TEXT,
+    )
+
+    if is_next:
+        print("  [VERSION] Beeline Internet Next: нейтральный пропуск сценария")
+        pytest.skip(f"[{site_label}] Beeline Internet Next version is outside current test scope")
+
+    # Continue from the clean URL after detection; cookies/localStorage remain
+    # in the same browser context.
+    ok, is_critical, nav_reason = safe_goto(page, base_url)
+    if not ok:
+        reason = f"не удалось вернуться на чистый URL {base_url} | {nav_reason}"
+        if is_critical:
+            skip_site_due_unavailability(site_label, "version", "Определение AB-версии Beeline", reason, page)
+        send_step_alert(site_label, "version", "Определение AB-версии Beeline", reason, page)
+        pytest.fail(f"[{site_label}] {reason}")
+    return detected
+
+
 SUPPRESS_BEELINE_CHECKADDRESS_ALERTS = True
 SUPPRESS_MTS_CHECKADDRESS_ALERTS = True
 
@@ -3966,10 +4057,13 @@ def run_site_scenario(page: Page, cfg: dict):
        4b. Попапы /business города (если has_business)
     """
     global SUPPRESS_TECH_ALERTS
+    base_url = cfg["base_url"]
+    if _is_beeline_internet_ab_url(base_url):
+        detect_beeline_internet_version(page, base_url)
+
     if str(cfg.get("_run_mode") or "legacy").strip().lower() == "form-oriented":
         run_form_oriented_scenario(page, cfg)
         return
-    base_url       = cfg["base_url"]
     has_name_field = cfg.get("has_name_field", False)
     sep            = "=" * 55
     site_label     = base_url.replace("https://", "").replace("http://", "").strip("/")

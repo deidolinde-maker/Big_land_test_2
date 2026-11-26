@@ -250,6 +250,7 @@ def page(request):
         if version:
             previous = getattr(current_page, "_mts_console_site_version", None)
             current_page._mts_console_site_version = version
+            current_page._console_site_version = version
             if previous != version:
                 print(f"  [VERSION] Console site_version: {version}")
 
