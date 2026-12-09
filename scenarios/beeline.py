@@ -266,6 +266,8 @@ def _house_suggest_timeout_ms(page: Page, base_timeout_ms: int) -> int:
 
 def _street_value_for_url(page: Page) -> str:
     current_url = _normalize_runtime_url(page.url or "")
+    if "sankt-peterburg" in current_url:
+        return "Ленсовета"
     if current_url in STREET_VALUE_BY_URL:
         return STREET_VALUE_BY_URL[current_url]
     for prefix, value in STREET_VALUE_BY_PREFIX.items():
