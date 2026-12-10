@@ -30,6 +30,7 @@ ALERT_STATE_FILE = Path(os.getenv("ALERT_STATE_FILE", "alert_state.json"))
 NORMAL_ALERT_MAX_PER_SITE = 5
 MASS_ALERT_SITE_THRESHOLD = 5
 MAX_MESSAGE_LEN = 3600
+ERROR_MENTION = "@Vlados_DudeQA_bot"
 
 try:
     # Avoid UnicodeEncodeError on Windows consoles with cp1251.
@@ -208,6 +209,8 @@ def build_runtime_alert(events: list[dict]) -> tuple[str, bool, str]:
         *blocks,
     ]
     append_report_links(message_lines)
+    if current:
+        message_lines.insert(0, ERROR_MENTION)
     message = trim_message(
         "\n\n".join(message_lines)
     )
@@ -499,6 +502,8 @@ def build_period_summary(runs: list[dict], slot: str) -> str:
 
     lines.extend(["", f"⏱️ Отчёт сформирован для окна: {slot} (МСК)"])
     append_report_links(lines)
+    if all_failures:
+        lines.insert(0, ERROR_MENTION)
     return trim_message("\n".join(lines).strip())
 
 
@@ -673,6 +678,8 @@ def build_summary(
 
     if has_any_category_output:
         append_report_links(lines)
+        if failed_total > 0:
+            lines.insert(0, ERROR_MENTION)
 
     return trim_message("\n".join(lines).strip()), has_any_category_output
 
