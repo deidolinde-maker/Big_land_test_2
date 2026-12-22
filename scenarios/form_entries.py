@@ -170,11 +170,8 @@ def locate(page, entry):
 
 def click(page, button, entry):
     if entry.get("beeline_card"):
-        from scenarios.beeline_next import DIALOG
-        if page.locator(DIALOG).filter(visible=True).count():
-            raise RuntimeError("Beeline dialog was already open")
-        button.click(timeout=7000)
-        return
+        from scenarios.beeline_next import click_card
+        return click_card(page, button, entry)
     if entry.get("placement") == "floating-quick-connect":
         page.evaluate("window.scrollTo(0, window.innerHeight * 1.35)")
     if entry.get("placement") and page.locator(NEXT_DIALOG).filter(visible=True).count():
@@ -221,6 +218,9 @@ def wait_for_entry(driver, page, entry, form_hint, timeout_ms=10_000):
     if entry.get("beeline_card"):
         from scenarios.beeline_next import DIALOG, ADDRESS
         form = visible_form(page, f"{DIALOG} {ADDRESS}", timeout_ms)
+        if form is not None and entry.get("title"):
+            expect(page.locator(DIALOG).filter(visible=True)).to_contain_text(
+                entry["title"], use_inner_text=True, timeout=timeout_ms)
         return ("connection", form) if form is not None else (None, None)
     if entry.get("placement"):
         form = next_form(page, entry["placement"], timeout_ms)

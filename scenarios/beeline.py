@@ -1926,10 +1926,18 @@ def _ensure_address_phone(phone) -> bool:
         digits = "".join(ch for ch in phone.input_value() if ch.isdigit())
         return digits in (PHONE_TEST_VALUE, "7" + PHONE_TEST_VALUE)
 
-    if not matches():
-        phone.fill("+7" + PHONE_TEST_VALUE)
+    if matches():
+        return True
+    # The CF7 mask moves the caret on click and may retain an old digit.
+    # Select the entire field without a mouse click. Only edit before submit.
+    for _ in range(2):
+        phone.focus()
+        phone.evaluate("el => el.setSelectionRange(0, el.value.length)")
+        phone.page.keyboard.insert_text("+7" + PHONE_TEST_VALUE)
         phone.blur()
-    return matches()
+        if matches():
+            return True
+    return False
 
 
 def fill_form(page: Page, container, form_type: str,
@@ -2252,6 +2260,7 @@ def fill_form(page: Page, container, form_type: str,
                 pass
     if (form_type == "checkaddress" and urlsplit(page.url).hostname == "online-beeline.ru"
             and not _ensure_address_phone(phone)):
+        print("  [FORM] ❌ checkaddress: после обработки маской номер отличается от тестового")
         return False
     try:
         phone_digits = "".join(ch for ch in (phone.input_value() or "") if ch.isdigit())
@@ -2703,6 +2712,9 @@ def _run_popup_cycle(page: Page, buttons: list, base_url: str,
     no_confirmation_by_text = {}
 
     for num, entry in enumerate(buttons, 1):
+        if entry.get("beeline_card") and failed:
+            # Another tariff cannot confirm a failed Next card.
+            break
         if stop_after_mts_internet_form_failure:
             print(
                 f"  [{label}] Остановка цикла: mts-internet уже получил "
@@ -2917,7 +2929,7 @@ def _run_popup_cycle(page: Page, buttons: list, base_url: str,
         form_type, container = entries.wait_for_entry(
             sys.modules[__name__], page, entry, form_hint, popup_wait_timeout_ms(page)
         )
-        if form_type is None:
+        if form_type is None and not entry.get("beeline_card"):
             recover_status = recover_from_unexpected_profit("ожидание целевого попапа")
             if recover_status == "reopened":
                 form_type, container = entries.wait_for_entry(

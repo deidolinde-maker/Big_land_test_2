@@ -278,3 +278,67 @@ def test_beeline_recovers_only_test_phone_and_keeps_cf7_guard(page):
     phone.evaluate("el => { el.value = '' }")
     assert not beeline._ensure_address_phone(phone)
     assert not entries.address_ready(page.locator("button"), beeline.PHONE_TEST_VALUE)
+
+
+def test_beeline_mask_replaces_a_full_incorrect_number(page):
+    from scenarios import beeline
+
+    page.set_content(legacy("checkaddress").replace("<form>", '<form class="wpcf7-form">'))
+    phone = page.locator("input[type=tel]")
+    phone.evaluate("""(field, digits) => {
+        const stale = '+7' + digits.slice(0, -1) + ((Number(digits.at(-1)) + 1) % 10);
+        field.value = stale;
+        field.oninput = evt => {
+            if (evt.data !== '+7' + digits) field.value = stale;
+        };
+    }""", beeline.PHONE_TEST_VALUE)
+    assert not entries.address_ready(page.locator("button"), beeline.PHONE_TEST_VALUE)
+    assert beeline._ensure_address_phone(phone)
+    assert entries.address_ready(page.locator("button"), beeline.PHONE_TEST_VALUE)
+
+
+def test_next_card_waits_for_handler_and_checks_tariff(page):
+    from scenarios import beeline
+
+    page._beeline_next = True
+    page.set_content("""<main>
+        <article><h3>Дом</h3><button>Подключить</button></article>
+        <dialog role="dialog"><h3>Дом</h3>
+        <form><input aria-label="Улица"><input aria-label="Дом">
+        <input type=tel aria-label="Мобильный телефон"></form></dialog>
+        </main>""")
+    entry, = beeline.collect_popup_buttons(page, allowed_form_hints={"connection"})
+    button = entries.locate(page, entry)
+    button.evaluate("""el => {
+        window.clicks = 0;
+        el.addEventListener('click', () => window.clicks++);
+        setTimeout(() => el.onclick = () => document.querySelector('dialog').showModal(), 450);
+    }""")
+    entries.click(page, button, entry)
+    assert page.evaluate("window.clicks") == 1
+    assert entries.wait_for_entry(beeline, page, entry, "connection", 500)[0] == "connection"
+    page.locator("dialog h3").evaluate("el => el.textContent = 'Другой тариф'")
+    with pytest.raises(AssertionError):
+        entries.wait_for_entry(beeline, page, entry, "connection", 150)
+
+
+def test_next_first_card_failure_cannot_be_hidden_by_another_tariff(page, monkeypatch):
+    from scenarios import beeline
+
+    page._beeline_next = True
+    page.set_content("""<article><button onclick="void 0">Подключить</button></article>
+        <article><button onclick="void 0">Подключить</button></article>""")
+    buttons = beeline.collect_popup_buttons(page, allowed_form_hints={"connection"})
+    assert len(buttons) == 2
+    monkeypatch.setattr(beeline, "safe_goto", lambda *args: (True, False, ""))
+    monkeypatch.setattr(beeline, "log_error", Mock())
+    monkeypatch.setattr(beeline, "close_mobile_burger_menu", Mock())
+    monkeypatch.setattr(beeline, "popup_click_settle_ms", lambda page: 0)
+    wait = Mock(return_value=(None, None))
+    monkeypatch.setattr(entries, "wait_for_entry", wait)
+    success, failed, reason, *_ = beeline._run_popup_cycle(
+        page, buttons, "https://beeline-internet.online/", entries.locate,
+        expected_form_types={"connection"})
+    assert (success, failed) == (0, 1)
+    assert "popup_not_found" in reason
+    wait.assert_called_once()

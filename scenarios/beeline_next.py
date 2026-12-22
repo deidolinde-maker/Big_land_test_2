@@ -30,11 +30,29 @@ def cards(page, mobile):
         """(buttons, mobile) => buttons.flatMap((b, i) => {
             if (b.closest(mobile) || b.closest('form') || b.disabled || !b.getClientRects().length
                 || !/^подключить$/i.test(b.innerText.trim())) return [];
-            return [{i, index: [...document.querySelectorAll('button')].indexOf(b)}];
+            const title = b.closest('article').querySelector('h3')?.innerText.trim();
+            return [{i, title: title || '', index: [...document.querySelectorAll('button')].indexOf(b)}];
         })""", mobile)
     return [dict(index=node["index"], css=css, css_nth=node["i"], text="подключить",
-                 trigger_kind="connection_card", form_hint="connection", beeline_card=True)
+                 trigger_kind="connection_card", form_hint="connection", beeline_card=True,
+                 title=node["title"])
             for node in nodes]
+
+
+def click_card(page, button, entry):
+    # The server-rendered Next button is already visible and enabled before
+    # React attaches its click handler. Re-resolve it while the DOM hydrates.
+    page.wait_for_function(
+        """([css, i]) => {
+            const b = document.querySelectorAll(css)[i];
+            return b && typeof b.onclick === 'function';
+        }""", arg=[entry["css"], entry["css_nth"]], timeout=10000)
+    if entry.get("title"):
+        expect(button.locator("xpath=ancestor::article[1]").locator("h3")).to_have_text(
+            entry["title"], timeout=3000)
+    if page.locator(DIALOG).filter(visible=True).count():
+        raise RuntimeError("Beeline dialog was already open")
+    button.click(timeout=7000)
 
 
 def fill(driver, page, form):
