@@ -24,6 +24,9 @@ from config.url_loader import (
 )
 from config.brand_scope import available_brand_scopes
 from alert_events import queue_alert_event
+from scenarios import beeline_next
+from scenarios import form_entries as entries
+from scenarios import form_results as results
 
 try:
     # Avoid UnicodeEncodeError on Windows consoles with cp1251.
@@ -144,13 +147,12 @@ def _with_beeline_debug_query(url: str) -> str:
     return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, query, parsed.fragment))
 
 
-def detect_beeline_internet_version(page: Page, base_url: str) -> str | None:
+def detect_beeline_internet_version(page: Page, base_url: str, *, brand_run: bool = False) -> str | None:
     """Detect Beeline Internet AB version before running form checks.
 
     The debug URL exposes ``site_version`` in the browser console.  The Next
-    variant also leaves ``landing-yandex-events:v1`` in localStorage.  A Next
-    result is intentionally skipped: it is outside the current locator scope
-    and must not make the Jenkins test red.
+    variant also leaves ``landing-yandex-events:v1`` in localStorage.  Brand runs
+    support both variants. The separate form-oriented runner is unchanged.
     """
     if not _is_beeline_internet_ab_url(base_url):
         return None
@@ -187,6 +189,7 @@ def detect_beeline_internet_version(page: Page, base_url: str) -> str | None:
 
     normalized_version = console_version.lower()
     is_next = normalized_version == "next" or storage_marker
+    page._beeline_next = is_next and brand_run
     detected = "Next" if is_next else (console_version or "Unknown")
     print(
         f"  [VERSION] Beeline Internet: {detected} "
@@ -196,12 +199,12 @@ def detect_beeline_internet_version(page: Page, base_url: str) -> str | None:
     allure.attach(
         f"debug_url={debug_url}\nconsole_site_version={console_version or 'none'}\n"
         f"localStorage[{BEELINE_NEXT_STORAGE_KEY}]={'present' if storage_marker else 'absent'}\n"
-        f"decision={'skip' if is_next else 'continue'}",
+        f"decision={'skip' if is_next and not brand_run else 'continue'}",
         name="Beeline AB version detection",
         attachment_type=allure.attachment_type.TEXT,
     )
 
-    if is_next:
+    if is_next and not brand_run:
         print("  [VERSION] Beeline Internet Next: нейтральный пропуск сценария")
         pytest.skip(f"[{site_label}] Beeline Internet Next version is outside current test scope")
 
@@ -596,14 +599,7 @@ FORM_CONFIGS = {
         "no_house":   False,
         "no_suggest": False,
     },
-    "undecided": {
-        "street":     ".undecided_address_street, .checkaddress_address_street",
-        "house":      ".undecided_address_house, .checkaddress_address_house",
-        "phone":      ".undecided_address_phone, .checkaddress_address_phone",
-        "submit":     ".undecided_address_button_send, .checkaddress_address_button_send",
-        "no_house":   False,
-        "no_suggest": False,
-    },
+    "undecided": dict(entries.UNDECIDED),
     "moving": {
         "street":     ".moving_address_street",
         "house":      ".moving_address_house",
@@ -831,6 +827,8 @@ def dismiss_region_popup(page: Page):
       2. Кнопка закрытия .popup__close внутри .popup-select-region__content-wrapper
     Безопасно вызывать на любом сайте — если попапа нет, просто ничего не делает.
     """
+    if beeline_next.active(page):
+        return beeline_next.banners(page)
     # Ждём чуть — попап появляется с небольшой задержкой после загрузки
     page.wait_for_timeout(600)
 
@@ -889,6 +887,8 @@ def accept_cookie_banner(page: Page):
     Безопасно вызывать на любом сайте — если баннера нет, ничего не делает.
     Ищет кнопку по нескольким вариантам — разные сайты используют разную вёрстку.
     """
+    if beeline_next.active(page):
+        return beeline_next.banners(page)
     # Ждём — Tilda/Beeline баннеры появляются с задержкой 0.5-1.5с
     page.wait_for_timeout(1500)
 
@@ -1138,6 +1138,8 @@ def open_domru_mobile_city_burger(page: Page) -> bool:
 
 
 def close_popup_or_page(page: Page):
+    if beeline_next.active(page):
+        return beeline_next.close(page)
     current = page.url.lower()
     if any(m in current for m in SUCCESS_URL_MARKERS):
         return
@@ -1413,12 +1415,15 @@ def detect_visible_region_popup(page: Page) -> str | None:
             pass
 
     try:
-        choose_btn = page.get_by_role("button", name="Выбрать город").first
-        if (
-            choose_btn.count() > 0
-            and choose_btn.is_visible()
-            and not _is_form_city_change_button(choose_btn)
-        ):
+        for button in page.get_by_role("button", name="Выбрать город").all():
+            if not button.is_visible() or _is_form_city_change_button(button):
+                continue
+            if beeline_next.active(page) and button.evaluate(
+                r"""el => /.+—\s*выбрать город$/i.test(el.getAttribute('aria-label') || '')
+                    && !el.closest('dialog,[role=dialog],[aria-modal=true],.popup-select-region')"""
+            ):
+                # The Next hero and section heading contain permanent city links.
+                continue
             return "button:has-text('Выбрать город')"
     except Exception:
         pass
@@ -1915,9 +1920,23 @@ def _stabilize_form_before_retry(page: Page, container, form_type: str) -> str:
 # Заполнение формы
 # ---------------------------------------------------------------------------
 
+def _ensure_address_phone(phone) -> bool:
+    """Recover from the CF7 mask changing digits, before any submit."""
+    def matches():
+        digits = "".join(ch for ch in phone.input_value() if ch.isdigit())
+        return digits in (PHONE_TEST_VALUE, "7" + PHONE_TEST_VALUE)
+
+    if not matches():
+        phone.fill("+7" + PHONE_TEST_VALUE)
+        phone.blur()
+    return matches()
+
+
 def fill_form(page: Page, container, form_type: str,
               has_name_field: bool = False,
               service_place_value: str | None = None) -> bool:
+    if beeline_next.active(page):
+        return form_type in {"checkaddress", "connection"} and beeline_next.fill(sys.modules[__name__], page, container)
     cfg        = FORM_CONFIGS[form_type]
     no_house   = cfg.get("no_house", False)
     no_suggest = cfg.get("no_suggest", False)
@@ -2231,6 +2250,9 @@ def fill_form(page: Page, container, form_type: str,
                 page.keyboard.press("Tab")
             except Exception:
                 pass
+    if (form_type == "checkaddress" and urlsplit(page.url).hostname == "online-beeline.ru"
+            and not _ensure_address_phone(phone)):
+        return False
     try:
         phone_digits = "".join(ch for ch in (phone.input_value() or "") if ch.isdigit())
         print(f"  [FORM] Телефон введён ({len(phone_digits)} digits)")
@@ -2243,6 +2265,11 @@ def fill_form(page: Page, container, form_type: str,
 
 
 def find_submit(container, form_type: str):
+    if beeline_next.active(container.page):
+        button = container.locator(beeline_next.SUBMIT)
+        if button.count() == 1 and button.is_visible() and button.is_enabled():
+            return button
+        return None
     cfg    = FORM_CONFIGS[form_type]
     submit_selectors = [cfg["submit"]]
 
@@ -2302,16 +2329,21 @@ def submit_with_confirmation(
         for attempt in range(1, attempts + 1):
             cf7_status = ""
             network_before = _snapshot_submit_network(page)
-            try:
-                last_submit.scroll_into_view_if_needed()
-                last_submit.click(force=True)
-            except Exception:
-                # Форма могла перерендериться — пробуем найти submit снова
-                last_submit = find_submit(container, form_type)
-                if last_submit is None:
+            if form_type == "checkaddress" or beeline_next.active(page):
+                if not entries.address_ready(last_submit, PHONE_TEST_VALUE):
                     return False
-                last_submit.scroll_into_view_if_needed()
-                last_submit.click(force=True)
+                last_submit.click(timeout=5000)
+            else:
+                try:
+                    last_submit.scroll_into_view_if_needed()
+                    last_submit.click(force=True)
+                except Exception:
+                    # Форма могла перерендериться — пробуем найти submit снова
+                    last_submit = find_submit(container, form_type)
+                    if last_submit is None:
+                        return False
+                    last_submit.scroll_into_view_if_needed()
+                    last_submit.click(force=True)
 
             # Validation messages appear immediately after the click on some forms.
             page.wait_for_timeout(250)
@@ -2356,6 +2388,7 @@ def submit_with_confirmation(
                 print("  [SUBMIT] New XHR/fetch after submit: none")
 
             if attempt < attempts:
+                results.event("retry", "no_confirmation")
                 print(f"  [SUBMIT] Повторная попытка {attempt + 1}/{attempts}")
                 try:
                     print("  [SUBMIT] Стабилизация формы перед retry")
@@ -2384,10 +2417,12 @@ def submit_with_confirmation(
 
 def wait_for_popup_with_fields(page: Page, timeout_ms: int = 10_000,
                                 form_hint=None):
+    if form_hint == "undecided":
+        return None, None  # Only the dedicated inline handler can select this form.
     form_types_to_check = (
         [(form_hint, FORM_CONFIGS[form_hint])]
         if form_hint and form_hint in FORM_CONFIGS
-        else list(FORM_CONFIGS.items())
+        else [(kind, cfg) for kind, cfg in FORM_CONFIGS.items() if kind != "undecided"]
     )
     poll_ms = 300
     elapsed = 0
@@ -2492,113 +2527,12 @@ def collect_popup_buttons(
     include_generic_buttons: bool = True,
     dedupe_css_by_text: bool = True,
 ) -> list:
-    """
-    Сбор триггеров попапов.
-    По умолчанию: generic-кнопки + кнопки по CSS-классам.
-    Для form-suite режима можно ограничить набор form_hint и отключить generic.
-    """
-    all_btns = page.locator("button")
-    total    = all_btns.count()
-    result   = []
-    seen_idx = set()
-    text_counters = {}
-
-    print(f"\n[COLLECT] Кнопок на странице: {total}")
-
-    # По ключевым словам (connection и др.)
-    if include_generic_buttons:
-        for i in range(total):
-            btn = all_btns.nth(i)
-            try:
-                if not btn.is_visible() or not btn.is_enabled():
-                    continue
-                text = (btn.inner_text() or "").strip().lower()
-                if not any(kw in text for kw in POPUP_OPEN_KEYWORDS):
-                    continue
-                if any(kw in text for kw in POPUP_SKIP_KEYWORDS):
-                    continue
-                if (
-                    _is_mts_internet_runtime_url(page.url)
-                    and (
-                        MTS_INTERNET_SKIP_BUTTON_TEXT in text
-                        or any(keyword in text for keyword in MTS_INTERNET_SKIP_BUTTON_KEYWORDS)
-                    )
-                ):
-                    print(f"  [COLLECT] SKIP MTS internet FAQ button '{text}'")
-                    continue
-                text_key = ("generic", text)
-                current_count = text_counters.get(text_key, 0)
-                if current_count >= POPUP_MAX_BUTTONS_PER_TEXT:
-                    print(
-                        f"  [COLLECT] SKIP duplicate text '{text}' "
-                        f"(limit={POPUP_MAX_BUTTONS_PER_TEXT})"
-                    )
-                    continue
-                seen_idx.add(i)
-                result.append(
-                    {
-                        "index": i,
-                        "text": text,
-                        "form_hint": None,
-                        "css": None,
-                        "trigger_kind": "generic",
-                    }
-                )
-                text_counters[text_key] = current_count + 1
-                print(f"  [COLLECT] #{len(result)} index={i} '{text}'")
-            except Exception:
-                pass
-
-    # По CSS-классам (profit, express-connection)
-    for form_hint, css_class in POPUP_BUTTON_CLASSES.items():
-        if form_hint == "business":
-            continue   # бизнес собирается отдельно
-        if allowed_form_hints is not None:
-            effective_hint_for_filter = "connection" if form_hint == "connection_card" else form_hint
-            if effective_hint_for_filter not in allowed_form_hints:
-                continue
-        btns = page.locator(css_class)
-        effective_form_hint = "connection" if form_hint == "connection_card" else form_hint
-        trigger_kind = "connection_card" if form_hint == "connection_card" else form_hint
-        for i in range(btns.count()):
-            btn = btns.nth(i)
-            try:
-                if not btn.is_visible() or not btn.is_enabled():
-                    continue
-                global_idx = btn.evaluate(
-                    "el => Array.from(document.querySelectorAll('button')).indexOf(el)"
-                )
-                if isinstance(global_idx, int) and global_idx >= 0 and global_idx in seen_idx:
-                    continue
-                text = (btn.inner_text() or "").strip().lower()
-                if dedupe_css_by_text:
-                    text_key = (effective_form_hint, text)
-                    current_count = text_counters.get(text_key, 0)
-                    if current_count >= POPUP_MAX_BUTTONS_PER_TEXT:
-                        print(
-                            f"  [COLLECT] SKIP duplicate text '{text}' ({effective_form_hint}) "
-                            f"(limit={POPUP_MAX_BUTTONS_PER_TEXT})"
-                        )
-                        continue
-                    text_counters[text_key] = current_count + 1
-                if isinstance(global_idx, int) and global_idx >= 0:
-                    seen_idx.add(global_idx)
-                result.append(
-                    {
-                        "index": global_idx,
-                        "text": text,
-                        "form_hint": effective_form_hint,
-                        "css": css_class,
-                        "trigger_kind": trigger_kind,
-                    }
-                )
-                print(f"  [COLLECT] #{len(result)} index={global_idx} "
-                      f"'{text}' ({effective_form_hint})")
-            except Exception:
-                pass
-
-    print(f"[COLLECT] Итого: {len(result)}\n")
-    return result
+    if beeline_next.active(page):
+        if allowed_form_hints is not None and "connection" not in allowed_form_hints:
+            return []
+        return beeline_next.cards(page, entries.MOBILE)
+    return entries.collect(sys.modules[__name__], page, allowed_form_hints,
+                           include_generic_buttons, dedupe_css_by_text)
 
 
 def dismiss_profit_popup(page: Page):
@@ -2676,10 +2610,12 @@ def process_auto_profit_popup(
         return 0, 0, None, False
 
     print("  [AUTO-PROFIT] Попап появился автоматически, запускаем полный submit-сценарий")
+    results.stage("fill")
     if not fill_form(page, container, form_type, has_name_field=has_name_field):
         log_error("form_not_filled", page, site_label, extra="auto profit popup")
         return 0, 1, "AUTO-PROFIT code=form_not_filled"[:220], True
 
+    results.stage("submit_button")
     submit = find_submit(container, form_type)
     if submit is None:
         log_error("submit_not_found", page, site_label, extra="auto profit popup")
@@ -2687,6 +2623,7 @@ def process_auto_profit_popup(
 
     if REALLY_SUBMIT:
         return_url_before_submit = page.url or base_url
+        results.stage("confirmation")
         ok = submit_with_confirmation(
             page,
             container,
@@ -2696,12 +2633,14 @@ def process_auto_profit_popup(
         )
         if ok:
             print("  [AUTO-PROFIT] ✅ Заявка принята")
+            results.event("confirmed", "submit")
             thanks_ok, thanks_reason = verify_thanks_close_and_return(
                 page,
                 return_url_before_submit,
                 allow_root_return=allow_root_return_after_thanks,
             )
             if not thanks_ok:
+                results.event("return_failed", "thanks_return", thanks_reason)
                 print(
                     "  [AUTO-PROFIT] ⚠️ Submit подтверждён, "
                     f"но возврат после Thanks не завершён: {thanks_reason}"
@@ -2757,7 +2696,7 @@ def _run_popup_cycle(page: Page, buttons: list, base_url: str,
     first_fail = None
     fail_details = []
     tested_form_types: set[str] = set()
-    successful_form_types: set[str] = set()
+    successful_form_types = results.completed_forms()
     tested_trigger_kinds: set[str] = set()
     stop_after_mts_internet_form_failure = False
     site_label = base_url.replace("https://", "").replace("http://", "").strip("/")
@@ -2778,9 +2717,20 @@ def _run_popup_cycle(page: Page, buttons: list, base_url: str,
             print(f"  [{label}] Целевая форма уже проверена, останавливаем цикл кнопок")
             break
 
+        # Brand runs submit each form once per service. Do not open other
+        # buttons of a completed form while waiting for a different form.
+        if expected_form_types and expected_form_types <= successful_form_types:
+            break
+        if expected_form_types and entry.get("form_hint") in successful_form_types:
+            continue
+
         text      = entry.get("text", "")
         form_hint = entry.get("form_hint")
         trigger_kind = str(entry.get("trigger_kind") or "generic")
+        entry_point = f"{trigger_kind}#{num}"
+        if entry.get("placement"):
+            entry_point += f":{entry['placement']}"
+        results.popup_entry(form_hint, expected_form_types, entry_point)
         if (
             expected_form_types
             and form_hint
@@ -2800,19 +2750,16 @@ def _run_popup_cycle(page: Page, buttons: list, base_url: str,
 
         def register_failure(code: str, details: str = ""):
             nonlocal failed, first_fail, stop_after_mts_internet_form_failure
+            results.event("failed", code)
             failed += 1
-            current_url = ""
-            try:
-                current_url = page.url
-            except Exception:
-                current_url = "n/a"
             entry_line = (
                 f"{label} {num}/{len(buttons)} text='{text}' hint={form_hint} "
-                f"code={code} url={current_url}"
+                f"code={code}"
             )
             if details:
                 entry_line += f" | {details}"
-            fail_details.append(entry_line[:600])
+            entry_line = results.clean_detail(entry_line)
+            fail_details.append(entry_line)
             if first_fail is None:
                 first_fail = entry_line[:220]
             print(f"  [FAIL-DETAIL] {entry_line}")
@@ -2856,8 +2803,7 @@ def _run_popup_cycle(page: Page, buttons: list, base_url: str,
                     accept_cookie_banner(page)
                     close_mobile_burger_menu(page)
                 retry_btn = btn_locator_fn(page, entry)
-                retry_btn.scroll_into_view_if_needed()
-                retry_btn.click(force=True)
+                entries.click(page, retry_btn, entry)
                 page.wait_for_timeout(popup_click_settle_ms(page))
                 print(f"  [{label}] Возобновляем проверку после AUTO-PROFIT")
                 return "reopened"
@@ -2895,8 +2841,7 @@ def _run_popup_cycle(page: Page, buttons: list, base_url: str,
             close_mobile_burger_menu(page)
             try:
                 retry_btn = btn_locator_fn(page, entry)
-                retry_btn.scroll_into_view_if_needed()
-                retry_btn.click(force=True)
+                entries.click(page, retry_btn, entry)
                 page.wait_for_timeout(popup_click_settle_ms(page))
             except Exception as e:
                 if form_hint == "business":
@@ -2927,20 +2872,16 @@ def _run_popup_cycle(page: Page, buttons: list, base_url: str,
                     register_failure("click_failed", f"{current_context} | {err}")
                     return None, None, "failed"
 
-            reopened_form_type, reopened_container = wait_for_popup_with_fields(
-                page,
-                timeout_ms=popup_wait_timeout_ms(page),
-                form_hint=form_hint,
+            reopened_form_type, reopened_container = entries.wait_for_entry(
+                sys.modules[__name__], page, entry, form_hint, popup_wait_timeout_ms(page)
             )
             if reopened_form_type is None:
                 recover_status_local = recover_from_unexpected_profit(
                     f"{current_context}: ожидание целевого попапа"
                 )
                 if recover_status_local == "reopened":
-                    reopened_form_type, reopened_container = wait_for_popup_with_fields(
-                        page,
-                        timeout_ms=popup_wait_timeout_ms(page),
-                        form_hint=form_hint,
+                    reopened_form_type, reopened_container = entries.wait_for_entry(
+                        sys.modules[__name__], page, entry, form_hint, popup_wait_timeout_ms(page)
                     )
                 elif recover_status_local == "failed":
                     return None, None, "failed"
@@ -2966,26 +2907,21 @@ def _run_popup_cycle(page: Page, buttons: list, base_url: str,
 
         try:
             btn = btn_locator_fn(page, entry)
-            btn.scroll_into_view_if_needed()
-            btn.click(force=True)
+            entries.click(page, btn, entry)
             page.wait_for_timeout(popup_click_settle_ms(page))
         except Exception as e:
             log_error("click_failed", page, site_label, extra=str(e)[:150])
             register_failure("click_failed", str(e).replace("\n", " ")[:180])
             continue
 
-        form_type, container = wait_for_popup_with_fields(
-            page,
-            timeout_ms=popup_wait_timeout_ms(page),
-            form_hint=form_hint,
+        form_type, container = entries.wait_for_entry(
+            sys.modules[__name__], page, entry, form_hint, popup_wait_timeout_ms(page)
         )
         if form_type is None:
             recover_status = recover_from_unexpected_profit("ожидание целевого попапа")
             if recover_status == "reopened":
-                form_type, container = wait_for_popup_with_fields(
-                    page,
-                    timeout_ms=popup_wait_timeout_ms(page),
-                    form_hint=form_hint,
+                form_type, container = entries.wait_for_entry(
+                    sys.modules[__name__], page, entry, form_hint, popup_wait_timeout_ms(page)
                 )
             elif recover_status == "failed":
                 continue
@@ -3000,6 +2936,9 @@ def _run_popup_cycle(page: Page, buttons: list, base_url: str,
             close_popup_or_page(page)
             continue
 
+        if trigger_kind == "connection_card" and reported_form_type == "connection":
+            # The entry was verified even if another trigger already submitted this form.
+            tested_trigger_kinds.add(trigger_kind)
         if reported_form_type in successful_form_types:
             print(
                 f"  [{label}] Пропуск формы '{reported_form_type}': "
@@ -3022,11 +2961,13 @@ def _run_popup_cycle(page: Page, buttons: list, base_url: str,
             continue
 
         for service_idx, service_value in enumerate(service_values, start=1):
+            results.begin(reported_form_type, entry_point, service_value)
             service_label = service_value if service_value else "без выбора варианта"
             print(
                 f"  [{label}] Вариант submit {service_idx}/{len(service_values)}: {service_label}"
             )
 
+            results.stage("fill")
             if not fill_form(
                 page,
                 container,
@@ -3038,7 +2979,9 @@ def _run_popup_cycle(page: Page, buttons: list, base_url: str,
                     f"заполнение целевой формы ({service_label})"
                 )
                 if recover_status == "reopened":
-                    form_type, container = wait_for_popup_with_fields(page, form_hint=form_hint)
+                    form_type, container = entries.wait_for_entry(
+                        sys.modules[__name__], page, entry, form_hint
+                    )
                     if form_type is None:
                         log_error("popup_not_found", page, site_label, extra="after auto-profit recovery")
                         register_failure("popup_not_found", f"after auto-profit recovery | service={service_label}")
@@ -3062,17 +3005,21 @@ def _run_popup_cycle(page: Page, buttons: list, base_url: str,
                     register_failure("form_not_filled", f"service={service_label}")
                     continue
 
+            results.stage("submit_button")
             submit = find_submit(container, form_type)
             if submit is None:
                 recover_status = recover_from_unexpected_profit(
                     f"поиск submit в целевой форме ({service_label})"
                 )
                 if recover_status == "reopened":
-                    form_type, container = wait_for_popup_with_fields(page, form_hint=form_hint)
+                    form_type, container = entries.wait_for_entry(
+                        sys.modules[__name__], page, entry, form_hint
+                    )
                     if form_type is None:
                         log_error("popup_not_found", page, site_label, extra="after auto-profit recovery")
                         register_failure("popup_not_found", f"after auto-profit recovery | service={service_label}")
                         continue
+                    results.stage("submit_button")
                     submit = find_submit(container, form_type)
                     if submit is None:
                         log_error("submit_not_found", page, site_label, extra=f"service={service_label}")
@@ -3089,6 +3036,7 @@ def _run_popup_cycle(page: Page, buttons: list, base_url: str,
 
             if REALLY_SUBMIT:
                 return_url_before_submit = page.url or base_url
+                results.stage("confirmation")
                 ok = submit_with_confirmation(
                     page, container, form_type,
                     timeout_ms=SUBMIT_CONFIRM_TIMEOUT_MS, attempts=2
@@ -3096,12 +3044,14 @@ def _run_popup_cycle(page: Page, buttons: list, base_url: str,
                 if ok:
                     print(f"  [{label}] ✅ Заявка принята ({service_label})")
                     tested_trigger_kinds.add(trigger_kind)
+                    results.event("confirmed", "submit")
                     thanks_ok, thanks_reason = verify_thanks_close_and_return(
                         page,
                         return_url_before_submit,
                         allow_root_return=allow_root_return_after_thanks,
                     )
                     if not thanks_ok:
+                        results.event("return_failed", "thanks_return", thanks_reason)
                         print(
                             f"  [{label}] ⚠️ Submit подтверждён ({service_label}), "
                             f"но возврат после Thanks не завершён: {thanks_reason}"
@@ -3119,11 +3069,13 @@ def _run_popup_cycle(page: Page, buttons: list, base_url: str,
             else:
                 print(f"  [{label}] ✅ Форма готова (REALLY_SUBMIT=False, {service_label})")
                 tested_trigger_kinds.add(trigger_kind)
+                results.event("prepared", "prepare")
                 close_popup_or_page(page)
                 success += 1
                 successful_form_types.add(reported_form_type)
 
             if service_idx < len(service_values):
+                results.begin(reported_form_type, entry_point, service_values[service_idx])
                 form_type, container, reopen_status = reopen_target_popup(
                     f"переоткрытие формы для варианта услуги ({service_label})"
                 )
@@ -3151,7 +3103,10 @@ def process_all_popups(page: Page, base_url: str,
                         service_mode: str = SERVICE_MODE_ALL,
                         allow_root_return_after_thanks: bool = False,
                         expected_form_types: set[str] | None = None,
-                        expect_connection_cards: bool = False) -> tuple[int, int, str | None, set[str], set[str]]:
+                        expect_connection_cards: bool = False,
+                        cards_only: bool = False) -> tuple[int, int, str | None, set[str], set[str]]:
+    if expected_form_types == {"undecided"}:
+        return 0, 0, None, set(), set()  # Dedicated inline handler owns this form.
     target_form_mode = bool(expected_form_types) and len(expected_form_types) == 1
     if target_form_mode:
         target_text = ", ".join(sorted(expected_form_types or set()))
@@ -3159,6 +3114,7 @@ def process_all_popups(page: Page, base_url: str,
 
     should_check_auto_profit = expected_form_types is None or "profit" in expected_form_types
     if should_check_auto_profit:
+        results.begin("profit", "auto_profit")
         auto_success, auto_failed, auto_first_fail, _auto_tested = process_auto_profit_popup(
             page,
             base_url,
@@ -3172,6 +3128,8 @@ def process_all_popups(page: Page, base_url: str,
 
     pretested_form_types: set[str] = set()
     pretested_trigger_kinds: set[str] = set()
+    if auto_success or auto_failed:
+        results.auto_result(auto_success, auto_failed, auto_first_fail)
     if _auto_tested:
         pretested_form_types.add("profit")
         pretested_trigger_kinds.add("auto_profit")
@@ -3226,38 +3184,14 @@ def process_all_popups(page: Page, base_url: str,
     if expect_connection_cards:
         card_buttons = [b for b in buttons if b.get("trigger_kind") == "connection_card"]
         other_buttons = [b for b in buttons if b.get("trigger_kind") != "connection_card"]
-        if card_buttons:
+        if cards_only:
+            buttons = card_buttons
+        elif card_buttons:
             buttons = card_buttons + other_buttons
             print(f"[POPUP] Приоритет card-триггеров: {len(card_buttons)}")
 
-    def locate(page, entry):
-        index = entry.get("index")
-        if isinstance(index, int) and index >= 0:
-            try:
-                btn = page.locator("button").nth(index)
-                if btn.count() > 0 and btn.is_visible() and btn.is_enabled():
-                    return btn
-            except Exception:
-                pass
-
-        css = entry.get("css")
-        if css:
-            try:
-                css_btns = page.locator(css)
-                for i in range(css_btns.count()):
-                    candidate = css_btns.nth(i)
-                    if candidate.count() > 0 and candidate.is_visible() and candidate.is_enabled():
-                        return candidate
-            except Exception:
-                pass
-
-        text = (entry.get("text") or "").strip()
-        if text:
-            return page.locator("button").filter(has_text=text).first
-        return page.locator("button").first
-
     success, failed, first_fail, tested_types, tested_trigger_kinds = _run_popup_cycle(
-        page, buttons, base_url, locate, label="POPUP",
+        page, buttons, base_url, entries.locate, label="POPUP",
         has_name_field=has_name_field,
         service_mode=service_mode,
         allow_root_return_after_thanks=allow_root_return_after_thanks,
@@ -3297,12 +3231,14 @@ def process_inline_connection_form(
         print("  [INLINE-CONNECTION] Ошибка поиска формы")
         return 0, 0, None, set()
 
+    results.stage("fill")
     filled = fill_form(page, container, "connection", has_name_field=has_name_field)
     if not filled:
         reason = "inline connection не заполнена (street/house/phone)"
         print(f"  [INLINE-CONNECTION] ❌ {reason}")
         return 0, 1, reason, {"connection"}
 
+    results.stage("submit_button")
     submit = find_submit(container, "connection")
     if not submit:
         reason = "кнопка отправки inline connection не найдена"
@@ -3311,6 +3247,7 @@ def process_inline_connection_form(
 
     if REALLY_SUBMIT:
         return_url_before_submit = page.url or base_url
+        results.stage("confirmation")
         ok = submit_with_confirmation(
             page, container, "connection",
             timeout_ms=SUBMIT_CONFIRM_TIMEOUT_MS, attempts=2
@@ -3320,6 +3257,7 @@ def process_inline_connection_form(
             print(f"  [INLINE-CONNECTION] ❌ {reason}")
             return 0, 1, reason, {"connection"}
 
+        results.event("confirmed", "submit")
         thanks_ok, thanks_reason = verify_thanks_close_and_return(
             page,
             return_url_before_submit,
@@ -3353,25 +3291,18 @@ def process_inline_undecided_form(
     (без popup-триггера).
     """
     print("\n[INLINE-UNDECIDED] Проверка inline-формы undecided")
-    cfg = FORM_CONFIGS["undecided"]
-    container = page.locator("section, form, div").filter(
-        has=page.locator(cfg["phone"])
-    ).first
-
-    try:
-        if container.count() == 0:
-            print("  [INLINE-UNDECIDED] Форма не найдена")
-            return 0, 0, None, set()
-    except Exception:
-        print("  [INLINE-UNDECIDED] Ошибка поиска формы")
+    container = entries.undecided_form(page)
+    if container is None:
         return 0, 0, None, set()
 
+    results.stage("fill")
     filled = fill_form(page, container, "undecided", has_name_field=has_name_field)
     if not filled:
         reason = "inline undecided не заполнена (street/house/phone)"
         print(f"  [INLINE-UNDECIDED] ❌ {reason}")
         return 0, 1, reason, {"undecided"}
 
+    results.stage("submit_button")
     submit = find_submit(container, "undecided")
     if not submit:
         reason = "кнопка отправки inline undecided не найдена"
@@ -3380,6 +3311,7 @@ def process_inline_undecided_form(
 
     if REALLY_SUBMIT:
         return_url_before_submit = page.url or base_url
+        results.stage("confirmation")
         ok = submit_with_confirmation(
             page, container, "undecided",
             timeout_ms=SUBMIT_CONFIRM_TIMEOUT_MS, attempts=2
@@ -3389,6 +3321,7 @@ def process_inline_undecided_form(
             print(f"  [INLINE-UNDECIDED] ❌ {reason}")
             return 0, 1, reason, {"undecided"}
 
+        results.event("confirmed", "submit")
         thanks_ok, thanks_reason = verify_thanks_close_and_return(
             page,
             return_url_before_submit,
@@ -3422,16 +3355,17 @@ def process_checkaddress_form(
     2) попап по кнопке .checkaddress_address_button
     """
     cfg = FORM_CONFIGS["checkaddress"]
-    container = page.locator("section, form, div").filter(
-        has=page.locator(cfg["phone"])
-    ).first
+    container = beeline_next.inline(page) if beeline_next.active(page) else entries.inline_address_form(page)
 
     try:
         has_inline = container.count() > 0
     except Exception:
         has_inline = False
 
+    if not has_inline and beeline_next.active(page):
+        return 0, 1, "Beeline Next inline address form not found"
     if not has_inline:
+        results.begin("checkaddress", "popup")
         print("  [CHECKADDRESS] Инлайн-форма не найдена, пробуем открыть попап по кнопке")
         triggers = page.locator(POPUP_BUTTON_CLASSES["checkaddress"])
         detected_form = None
@@ -3491,20 +3425,25 @@ def process_checkaddress_form(
             return 0, 1, reason
         container = popup_container
 
+    results.stage("fill")
     filled = fill_form(page, container, "checkaddress")
     if not filled:
         return 0, 1, "форма checkaddress не заполнена"
 
+    results.stage("submit_button")
     submit = find_submit(container, "checkaddress")
     if not submit:
         return 0, 1, "кнопка отправки checkaddress не найдена"
 
     submit.scroll_into_view_if_needed()
+    if not REALLY_SUBMIT and not entries.address_ready(submit, PHONE_TEST_VALUE):
+        return 0, 1, "checkaddress не готова или телефон не принадлежит форме"
     print("  ✅ checkaddress готова")
     if not REALLY_SUBMIT:
         return 1, 0, None
 
     return_url_before_submit = page.url or base_url
+    results.stage("confirmation")
     ok = submit_with_confirmation(
         page,
         container,
@@ -3515,6 +3454,7 @@ def process_checkaddress_form(
     if not ok:
         return 0, 1, "подтверждение отправки не получено"
 
+    results.event("confirmed", "submit")
     thanks_ok, thanks_reason = verify_thanks_close_and_return(
         page,
         return_url_before_submit,
@@ -3798,11 +3738,16 @@ def _form_oriented_presence_error(form_type: str, reason: str) -> str:
 
 
 def _find_presence_trigger(page: Page, form_type: str):
+    if form_type == "connection_cards":
+        cards = page.locator(entries.desktop(entries.card_selector(page))).filter(visible=True)
+        return cards.first if cards.count() else None
+    if form_type == "undecided":
+        return None
     effective_form_type = "connection" if form_type == "connection_cards" else form_type
     selector = POPUP_BUTTON_CLASSES.get(effective_form_type)
     if not selector:
         return None
-    buttons = page.locator(selector)
+    buttons = page.locator(entries.desktop(selector))
     for index in range(buttons.count()):
         button = buttons.nth(index)
         try:
@@ -3813,7 +3758,7 @@ def _find_presence_trigger(page: Page, form_type: str):
     return None
 
 
-def _presence_container_has_required_fields(container, form_type: str) -> bool:
+def _presence_container_has_required_fields(container, form_type: str, page=None) -> bool:
     effective_form_type = "connection" if form_type == "connection_cards" else form_type
     cfg = FORM_CONFIGS.get(effective_form_type)
     if not cfg:
@@ -3842,12 +3787,18 @@ def _presence_check_one_form(page: Page, base_url: str, form_type: str) -> tuple
         return True, "business presence-check skipped while business steps are disabled"
 
     effective_form_type = "connection" if form_type == "connection_cards" else form_type
-    if effective_form_type in {"connection", "undecided"}:
+    if form_type == "connection_cards":
+        return entries.card_presence(sys.modules[__name__], page)
+    if form_type == "undecided":
+        if entries.undecided_form(page) is None:
+            return False, "no distinct undecided form"
+        return True, "dedicated undecided form"
+    if effective_form_type == "connection" and not entries.is_new_theme(page):
         inline_container = find_visible_form_container_by_phone(
             page, FORM_CONFIGS[effective_form_type]
         )
         if inline_container is not None and _presence_container_has_required_fields(
-            inline_container, effective_form_type
+            inline_container, effective_form_type, page
         ):
             close_popup_or_page(page)
             return True, "inline form detected"
@@ -3859,7 +3810,7 @@ def _presence_check_one_form(page: Page, base_url: str, form_type: str) -> tuple
             form_hint="profit",
         )
         if detected_type == "profit" and auto_container is not None:
-            if _presence_container_has_required_fields(auto_container, "profit"):
+            if _presence_container_has_required_fields(auto_container, "profit", page):
                 close_popup_or_page(page)
                 return True, "automatic popup detected"
             close_popup_or_page(page)
@@ -3883,7 +3834,7 @@ def _presence_check_one_form(page: Page, base_url: str, form_type: str) -> tuple
     try:
         if detected_type != effective_form_type or container is None:
             return False, f"opened form type={detected_type or 'none'}"
-        if not _presence_container_has_required_fields(container, effective_form_type):
+        if not _presence_container_has_required_fields(container, effective_form_type, page):
             return False, "required fields or submit control not found"
         return True, "popup opened with required controls"
     finally:
@@ -3935,7 +3886,10 @@ def run_form_oriented_scenario(page: Page, cfg: dict):
 
     if primary_form == "express":
         primary_form = "express-connection"
-    if primary_form == "connection_cards":
+    cards_only = primary_form == "connection_cards" or cfg.get("_requested_form_suite") == "connection_cards"
+    if cards_only:
+        expected_forms.discard("connection")
+        expected_forms.add("connection_cards")
         primary_form = "connection"
     if primary_form not in FORM_CONFIGS or primary_form == "business":
         raise pytest.UsageError(f"Неподдерживаемая primary форма: {primary_form!r}")
@@ -3989,19 +3943,21 @@ def run_form_oriented_scenario(page: Page, cfg: dict):
                             full_failures.append("checkaddress form did not open")
                         elif not fill_form(page, container, "checkaddress", has_name_field=has_name_field):
                             full_failures.append("checkaddress form not filled")
-                        elif not submit_with_confirmation(
+                        elif REALLY_SUBMIT and not submit_with_confirmation(
                             page, container, "checkaddress", timeout_ms=SUBMIT_CONFIRM_TIMEOUT_MS, attempts=2
                         ):
                             full_failures.append("checkaddress confirmation not received")
                     except Exception as exc:
                         full_failures.append(str(exc)[:300])
             elif primary_form == "connection":
-                s, f, first, tested = process_all_popups(
+                s, f, first, tested, triggers = process_all_popups(
                     page, base_url, has_name_field=has_name_field,
                     service_mode=service_mode, allow_root_return_after_thanks=True,
-                    expected_form_types=primary_expected,
+                    expected_form_types=primary_expected, expect_connection_cards=cards_only, cards_only=cards_only,
                 )
-                if "connection" not in tested:
+                if cards_only and "connection_card" not in triggers:
+                    full_failures.append("connection_card did not open")
+                if not cards_only and "connection" not in tested:
                     inline_s, inline_f, inline_first, inline_tested = process_inline_connection_form(
                         page, base_url, has_name_field=has_name_field, allow_root_return_after_thanks=True
                     )
@@ -4012,7 +3968,7 @@ def run_form_oriented_scenario(page: Page, cfg: dict):
                 if f > 0 or "connection" not in tested:
                     full_failures.append(first or "connection full-check failed")
             elif primary_form == "undecided":
-                s, f, first, tested = process_all_popups(
+                s, f, first, tested, _ = process_all_popups(
                     page, base_url, has_name_field=has_name_field,
                     service_mode=service_mode, allow_root_return_after_thanks=True,
                     expected_form_types=primary_expected,
@@ -4049,207 +4005,16 @@ def run_form_oriented_scenario(page: Page, cfg: dict):
 
 
 def run_site_scenario(page: Page, cfg: dict):
-    """
-    Полный сценарий для сайта:
-    1. Форма checkaddress (если есть)
-    2. Все попапы главной
-    3. Попапы /business (если есть)
-    4. Сценарий города (если задан city_name):
-       4a. Попапы главной города
-       4b. Попапы /business города (если has_business)
-    """
-    global SUPPRESS_TECH_ALERTS
     base_url = cfg["base_url"]
     if _is_beeline_internet_ab_url(base_url):
-        detect_beeline_internet_version(page, base_url)
+        brand_run = cfg.get("_brand_scope") == SCOPE and cfg.get("_run_mode") != "form-oriented"
+        detect_beeline_internet_version(page, base_url, brand_run=brand_run)
 
     if str(cfg.get("_run_mode") or "legacy").strip().lower() == "form-oriented":
         run_form_oriented_scenario(page, cfg)
         return
-    has_name_field = cfg.get("has_name_field", False)
-    sep            = "=" * 55
-    site_label     = base_url.replace("https://", "").replace("http://", "").strip("/")
-    city_name      = cfg.get("city_name")
-    city_base      = None
-    city_biz       = None
-    service_mode   = normalize_service_mode(cfg.get("_service_mode", SERVICE_MODE_ALL))
-    source_mode    = str(cfg.get("_source_mode") or "").strip().lower()
-    is_url_mode    = source_mode == "url_file"
-    expect_connection_cards = bool(cfg.get("_expect_connection_cards", False))
-    expected_forms, unsupported_forms = normalize_expected_form_types(cfg)
-    optional_expected_forms, _ = normalize_expected_form_types(
-        {"_expected_form_types": cfg.get("_optional_expected_form_types", [])}
-    )
-    expected_popup_forms = expected_forms - {"checkaddress", "business"}
-    optional_popup_forms = optional_expected_forms - {"checkaddress", "business"}
-    expected_business_forms = {"business"} if "business" in expected_forms else set()
-    total_success_submits = 0
-    deferred_checkaddress_reason: str | None = None
+    results.run_brand_forms(sys.modules[__name__], page, cfg)
 
-    print(f"\n{'#'*55}\n# САЙТ: {site_label} | MODE: {service_mode}\n{'#'*55}")
-    if is_url_mode:
-        print(f"  [URL-MODE] expected forms: {', '.join(sorted(expected_forms)) or '(none)'}")
-        if optional_popup_forms:
-            print(f"  [URL-MODE] optional popup forms: {', '.join(sorted(optional_popup_forms))}")
-    if unsupported_forms:
-        text = (
-            f"[{site_label}] Формы ещё не реализованы в тесте: "
-            f"{', '.join(sorted(unsupported_forms))}"
-        )
-        print(f"  [FORM] {text}")
-        allure.attach(
-            text,
-            name=f"Unsupported expected forms ({site_label})",
-            attachment_type=allure.attachment_type.TEXT,
-        )
-
-    # ── 1. Форма checkaddress ─────────────────────────────────────────────
-    with allure.step("Шаг 1: форма checkaddress"):
-        if ("checkaddress" in expected_forms) if is_url_mode else cfg.get("has_checkaddress"):
-            print(f"\n{sep}\n[{site_label}] Шаг 1: форма checkaddress\n{sep}")
-            goto_or_handle_step(page, base_url, site_label, "1", "форма checkaddress")
-            close_overlays(page)
-
-            checkaddress_success, checkaddress_failed, step_reason = process_checkaddress_form(
-                page,
-                base_url,
-                allow_root_return_after_thanks=is_url_mode,
-            )
-            total_success_submits += checkaddress_success
-            if checkaddress_failed > 0 and step_reason:
-                # Шумоподавление: отправляем step-alert по checkaddress только
-                # если в рамках текущего URL не было ни одного успешного submit.
-                deferred_checkaddress_reason = step_reason[:900]
-        else:
-            reason = (
-                "не входит в expected forms текущего URL"
-                if is_url_mode
-                else "has_checkaddress=False"
-            )
-            mark_step_not_applicable(site_label, "1", "форма checkaddress", reason)
-
-    # ── 2. Попапы главной ─────────────────────────────────────────────────
-    with allure.step("Шаг 2: попапы главной"):
-        if is_url_mode and not expected_popup_forms and not expect_connection_cards:
-            mark_step_not_applicable(
-                site_label,
-                "2",
-                "попапы главной",
-                "для текущего form-suite popup-типы не ожидаются",
-            )
-        else:
-            print(f"\n{sep}\n[{site_label}] Шаг 2: попапы главной\n{sep}")
-            goto_or_handle_step(page, base_url, site_label, "2", "попапы главной")
-            close_overlays(page)
-            try:
-                s, f, first_fail, tested_popup_forms, tested_trigger_kinds = process_all_popups(
-                    page,
-                    base_url,
-                    has_name_field=has_name_field,
-                    service_mode=service_mode,
-                    allow_root_return_after_thanks=is_url_mode,
-                    expected_form_types=expected_popup_forms if is_url_mode else None,
-                    expect_connection_cards=expect_connection_cards if is_url_mode else False,
-                )
-            except SiteUnavailableError as e:
-                skip_site_due_unavailability(site_label, "2", "попапы главной", str(e), page)
-            if is_url_mode and "connection" in expected_popup_forms and "connection" not in tested_popup_forms:
-                inline_s, inline_f, inline_first_fail, inline_tested = process_inline_connection_form(
-                    page,
-                    base_url,
-                    has_name_field=has_name_field,
-                    allow_root_return_after_thanks=is_url_mode,
-                )
-                s += inline_s
-                f += inline_f
-                tested_popup_forms |= inline_tested
-                if first_fail is None and inline_first_fail:
-                    first_fail = inline_first_fail[:220]
-            if is_url_mode and "undecided" in expected_popup_forms and "undecided" not in tested_popup_forms:
-                inline_s, inline_f, inline_first_fail, inline_tested = process_inline_undecided_form(
-                    page,
-                    base_url,
-                    has_name_field=has_name_field,
-                    allow_root_return_after_thanks=is_url_mode,
-                )
-                # Для A/B-кейсов (например, mts-home-online.ru) undecided может быть optional:
-                # если форма не подтвердилась/не заполнилась, не считаем это ошибкой шага.
-                if "undecided" in optional_popup_forms and inline_f > 0 and inline_s == 0:
-                    optional_reason = inline_first_fail or "inline undecided недоступна"
-                    print(
-                        "  [INLINE-UNDECIDED] ℹ️ optional форма не подтверждена "
-                        f"(допустимо): {optional_reason}"
-                    )
-                    inline_f = 0
-                    inline_first_fail = None
-                s += inline_s
-                f += inline_f
-                tested_popup_forms |= inline_tested
-                if first_fail is None and inline_first_fail:
-                    first_fail = inline_first_fail[:220]
-            if is_url_mode:
-                missing_popup_forms = expected_popup_forms - tested_popup_forms
-                missing_required_popup_forms = missing_popup_forms - optional_popup_forms
-                missing_optional_popup_forms = missing_popup_forms & optional_popup_forms
-                if missing_optional_popup_forms:
-                    optional_text = ", ".join(sorted(missing_optional_popup_forms))
-                    print(f"  [POPUP] ℹ️ optional формы не обнаружены (допустимо): {optional_text}")
-                if missing_required_popup_forms:
-                    f += len(missing_required_popup_forms)
-                    missing_text = ", ".join(sorted(missing_required_popup_forms))
-                    detail = f"не найдены ожидаемые типы форм: {missing_text}"
-                    if first_fail is None:
-                        first_fail = detail[:220]
-                    print(f"  [POPUP] ❌ {detail}")
-                if expect_connection_cards and "connection_card" not in tested_trigger_kinds:
-                    f += 1
-                    detail = "не сработал card-триггер connection_address_card_button"
-                    if first_fail is None:
-                        first_fail = detail[:220]
-                    print(f"  [POPUP] ❌ {detail}")
-            total_success_submits += s
-            if f > 0:
-                reason = f"{f} ошибок, {s} успешно"
-                if first_fail:
-                    reason += f" | first={first_fail}"
-                if total_success_submits > 0:
-                    print(
-                        "  [STEP-ALERT] ℹ️ suppressed alert for step 2: "
-                        f"по URL найден успешный submit ({total_success_submits})"
-                    )
-                    f = 0
-                    first_fail = None
-                else:
-                    send_step_alert(site_label, "2", "попапы главной", reason[:900], page)
-            assert f == 0, (
-                f"[{site_label}] Попапы главной: {f} ошибок, {s} успешно"
-                + (f" | first={first_fail}" if first_fail else "")
-            )
-
-    if deferred_checkaddress_reason:
-        if total_success_submits <= 0:
-            if (
-                (SUPPRESS_BEELINE_CHECKADDRESS_ALERTS and _is_beeline_runtime_url(base_url))
-                or (SUPPRESS_MTS_CHECKADDRESS_ALERTS and _is_mts_runtime_url(base_url))
-            ):
-                print(
-                    "  [STEP-ALERT] ℹ️ suppressed temporary MTS/Beeline checkaddress alert: "
-                    f"{deferred_checkaddress_reason}"
-                )
-            else:
-                send_step_alert(site_label, "1", "форма checkaddress", deferred_checkaddress_reason, page)
-        else:
-            print(
-                "  [STEP-ALERT] ℹ️ suppressed checkaddress alert: "
-                f"по URL найден успешный submit ({total_success_submits})"
-            )
-
-    print(f"\n{'#'*55}\n# ✅ ГОТОВО: {site_label}\n{'#'*55}\n")
-
-
-# ---------------------------------------------------------------------------
-
-# Independent Beeline scenario entrypoint.
 
 SCOPE = "beeline"
 
@@ -4297,4 +4062,3 @@ def test_beeline(
         "true" if cfg.get("_domain_session") else "false",
     )
     run_site_scenario(page, cfg)
-

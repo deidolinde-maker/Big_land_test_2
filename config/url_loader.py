@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -64,6 +65,27 @@ def _apply_scope_form_baselines(configs: dict[str, dict]) -> None:
         cfg["_optional_expected_form_types"] = sorted(
             form for form in (cfg.get("_optional_expected_form_types") or []) if form != "business"
         )
+
+
+def _apply_desktop_inventory(configs: dict[str, dict]) -> None:
+    """Apply reviewed desktop suites only to exact brand URLs, after inheritance.
+
+    New pages keep the inherited baseline. The active A/B theme may narrow
+    these suites at runtime. A missing DOM element never edits expectations.
+    """
+    path = Path(__file__).with_name("form_expectations") / "brand_desktop.json"
+    inventory = json.loads(path.read_text(encoding="utf-8"))
+    for cfg in configs.values():
+        url = canonicalize_url(cfg["base_url"])
+        if url not in inventory:
+            continue
+        suites = inventory[url]
+        if not isinstance(suites, list) or not suites or any(
+            name not in FORM_SUITE_TO_FORM_TYPE or name == "business" for name in suites
+        ):
+            raise ValueError(f"Invalid desktop form suites for {url}: {suites!r}")
+        cfg["_expected_form_types"] = sorted({FORM_SUITE_TO_FORM_TYPE[name] for name in suites})
+        cfg["_expect_connection_cards"] = "connection_cards" in suites
 
 
 def available_url_brands() -> list[str]:
@@ -237,6 +259,7 @@ def build_site_configs_from_brand_scope(
         cfg["_domain_session"] = scope_key in {"mts_gpon_ab", "mts_home_online_ab"}
         cfg["_mts_ab_scenario"] = cfg["_domain_session"]
     _apply_scope_form_baselines(configs)
+    _apply_desktop_inventory(configs)
     return configs
 
 
