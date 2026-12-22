@@ -1,5 +1,6 @@
 """Hermetic DOM regression tests. No navigation, credentials or real submit."""
 import importlib
+from functools import partial
 from unittest.mock import Mock
 
 import pytest
@@ -50,6 +51,12 @@ def test_card_priority_and_mobile_exclusion(page, brand):
 @pytest.mark.parametrize("brand", available_brand_scopes())
 def test_undecided_never_uses_first_checkaddress(page, brand, monkeypatch):
     driver = importlib.import_module("scenarios." + brand)
+    if driver is gpon:
+        # Static markup cannot change. Exercise the real selector without
+        # waiting for a live page or navigating away from the fixture.
+        monkeypatch.setattr(driver, "_wait_for_undecided", partial(driver._wait_for_undecided, timeout_ms=0))
+        monkeypatch.setattr(driver, "safe_goto", Mock(return_value=(True, False, "")))
+        monkeypatch.setattr(driver, "close_overlays", Mock())
     monkeypatch.setattr(driver, "fill_form", Mock(return_value=True))
     monkeypatch.setattr(driver, "submit_with_confirmation", Mock())
     monkeypatch.setattr(driver, "REALLY_SUBMIT", False)

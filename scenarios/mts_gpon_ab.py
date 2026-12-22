@@ -5,7 +5,7 @@ urls/brand_scopes/mts_gpon_ab.txt.
 """
 
 import pytest
-from playwright.sync_api import Page, expect
+from playwright.sync_api import Error as PlaywrightError, Page, expect
 import allure
 import os
 import requests
@@ -1438,6 +1438,23 @@ def _wait_until_left_success_url(page: Page, timeout_ms: int = 6000) -> bool:
     return not _is_success_url(page.url)
 
 
+def _on_landing(page: Page, url: str, allow_root: bool = False) -> bool:
+    expected, actual = urlsplit(url), urlsplit(page.url)
+    path = actual.path.rstrip("/")
+    return (actual.scheme == expected.scheme and actual.netloc == expected.netloc
+            and (path == expected.path.rstrip("/") or (allow_root and not path)))
+
+
+def _landing_ready(page: Page) -> bool:
+    marker = ('[data-form-placement="home-primary"] [data-testid="mts-address-street-input"]'
+              if _use_mts_next_locators(page) else ".checkaddress_address_phone")
+    try:
+        page.locator(marker).filter(visible=True).first.wait_for(state="visible", timeout=5000)
+        return True
+    except PlaywrightError:
+        return False
+
+
 def verify_thanks_close_and_return(
     page: Page,
     return_url: str,
@@ -1466,49 +1483,28 @@ def verify_thanks_close_and_return(
                 page.wait_for_timeout(500)
                 if _wait_until_left_success_url(page, timeout_ms=2500):
                     action = "go_back"
-            except Exception:
-                pass
+            except PlaywrightError as exc:
+                print(f"  [THANKS] Ошибка go_back: {type(exc).__name__}")
 
-        if _is_success_url(page.url):
-            try:
-                page.goto(return_url, wait_until="domcontentloaded", timeout=15000)
-                page.wait_for_timeout(500)
-                if _wait_until_left_success_url(page, timeout_ms=2500):
-                    action = "goto_return_url"
-            except Exception as e:
-                return False, f"не удалось вернуться на главную ({e})"
-
-        if _is_success_url(page.url):
-            return False, f"после action={action} остались на Thanks ({page.url})"
-
-        expected_host = (urlsplit(return_url).netloc or "").lower()
-        current_host = (urlsplit(page.url).netloc or "").lower()
-        if expected_host and current_host and expected_host != current_host:
-            # Для ряда лендингов допустим возврат с регионального поддомена
-            # на базовый домен (например, moskva.site.ru -> site.ru).
-            host_fallback_ok = (
-                allow_root_return
-                and expected_host.endswith("." + current_host)
-            )
-            if host_fallback_ok:
-                print(
-                    "  [THANKS] Возврат на базовый домен допустим "
-                    f"({expected_host} -> {current_host})"
-                )
-            else:
-                return False, f"возврат на другой хост ({current_host} вместо {expected_host})"
-
-        expected_path = (urlsplit(return_url).path or "").rstrip("/")
-        current_path = (urlsplit(page.url).path or "").rstrip("/")
-        if expected_path and expected_path != "/" and not current_path.startswith(expected_path):
-            if allow_root_return and current_path in ("", "/"):
-                print(f"  [THANKS] Возврат на корень допустим для expected={expected_path}")
-            else:
-                return False, f"возврат на другой путь ({current_path} вместо {expected_path})"
-
-        region_sel = detect_visible_region_popup(page)
-        if region_sel:
-            return False, f"после возврата виден region-popup ({region_sel})"
+        # A failed history navigation may leave the old URL in the address bar
+        # or commit a browser error document. Never repeat the form submission.
+        browser_error = page.url.startswith(("chrome-error:", "about:neterror", "about:blank"))
+        needs_navigation = browser_error or _is_success_url(page.url)
+        if not needs_navigation and not _on_landing(page, return_url, allow_root_return):
+            return False, "возврат на другой хост или путь"
+        if needs_navigation or not _landing_ready(page):
+            print(f"  [THANKS] Восстановление исходной страницы после {action}")
+            ok, _, reason = safe_goto(page, return_url, retries=2, goto_timeout_ms=15000)
+            if not ok:
+                return False, f"не удалось восстановить страницу: {reason}"
+            action = "goto_return_url"
+            if not _landing_ready(page):
+                return False, "адресная форма не готова после восстановления страницы"
+        if not _on_landing(page, return_url, allow_root_return):
+            return False, "неверный адрес после возврата"
+        region = detect_visible_region_popup(page)
+        if region:
+            return False, f"после возврата виден region-popup ({region})"
 
         print(f"  [THANKS] ✅ Возврат на главную подтверждён ({action})")
         return True, action
@@ -3036,9 +3032,7 @@ def _run_popup_cycle(page: Page, buttons: list, base_url: str,
                             f"  [{label}] ⚠️ Submit подтверждён ({service_label}), "
                             f"но возврат после Thanks не завершён: {thanks_reason}"
                         )
-                        success += 1
-                        successful_form_types.add(reported_form_type)
-                        continue
+                        # Still reopen the card below for any remaining service.
                     success += 1
                     successful_form_types.add(reported_form_type)
                 else:
@@ -3264,6 +3258,18 @@ def process_inline_connection_form(
     return 1, 0, None, {"connection"}
 
 
+def _wait_for_undecided(page: Page, base_url: str, timeout_ms: int = 5000):
+    deadline = time.monotonic() + timeout_ms / 1000
+    while _on_landing(page, base_url):
+        form = entries.undecided_form(page)
+        if form is not None and _on_landing(page, base_url):
+            return form
+        if time.monotonic() >= deadline:
+            break
+        page.wait_for_timeout(200)
+    return None
+
+
 def process_inline_undecided_form(
     page: Page,
     base_url: str,
@@ -3276,9 +3282,21 @@ def process_inline_undecided_form(
     (без popup-триггера).
     """
     print("\n[INLINE-UNDECIDED] Проверка inline-формы undecided")
-    container = entries.undecided_form(page)
-    if container is None:
+    if _use_mts_next_locators(page):
         return 0, 0, None, set()
+    container = _wait_for_undecided(page, base_url)
+    if container is None:
+        # Thanks can return to the root instead of the requested city.
+        print(f"  [INLINE-UNDECIDED] Повторно открываем {base_url} перед поиском формы")
+        results.stage("navigation")
+        ok, _, reason = safe_goto(page, base_url, retries=2)
+        if not ok or not _on_landing(page, base_url):
+            return 0, 1, reason or "неверная страница для undecided", {"undecided"}
+        close_overlays(page)
+        container = _wait_for_undecided(page, base_url)
+        if container is None:
+            print("  [INLINE-UNDECIDED] Не найдена единственная видимая форма со всеми полями")
+            return 0, 0, None, set()
 
     results.stage("fill")
     filled = fill_form(page, container, "undecided", has_name_field=has_name_field)
