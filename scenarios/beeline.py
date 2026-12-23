@@ -5,14 +5,15 @@ urls/brand_scopes/beeline.txt.
 """
 
 import pytest
-from playwright.sync_api import Page, expect
+from playwright.sync_api import Error as PlaywrightError, Page, expect
 import allure
 import os
 import requests
+import re
 import time
 import sys
 import json
-from urllib.parse import quote, urlsplit, urlunsplit
+from urllib.parse import parse_qs, quote, urlsplit, urlunsplit
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 from site_configs import select_site_configs
@@ -137,6 +138,25 @@ BEELINE_DEBUG_QUERY = "_ym_debug=1"
 def _is_beeline_internet_ab_url(url: str) -> bool:
     host = (urlsplit(url or "").hostname or "").lower().rstrip(".")
     return host == BEELINE_INTERNET_AB_HOST
+
+
+def _online_beeline_root(url: str) -> bool:
+    parsed = urlsplit(url)
+    return parsed.hostname == "online-beeline.ru" and parsed.path in ("", "/")
+
+
+def _bind_online_version(page: Page) -> None:
+    if not _online_beeline_root(page.url):
+        pytest.fail("online-beeline.ru: после навигации открылась другая страница")
+    version = beeline_next.online_version(page, timeout_ms=NAV_GOTO_TIMEOUT_MS)
+    previous = getattr(page, "_online_beeline_version", None)
+    if previous and previous != version:
+        pytest.fail(f"online-beeline.ru: сменилась версия в рамках одной сессии ({previous} → {version})")
+    page._online_beeline_version = version
+    page._beeline_next = version == "Next"
+    if not previous:
+        print(f"  [VERSION] online-beeline.ru: {version} (DOM)")
+        allure.dynamic.parameter("site_version", version)
 
 
 def _with_beeline_debug_query(url: str) -> str:
@@ -1209,6 +1229,8 @@ def safe_goto(
                 page.wait_for_timeout(1500)
                 continue
 
+            if _online_beeline_root(url):
+                _bind_online_version(page)
             print(f"  [NAV] {url}")
             return True, False, ""
         except Exception as e:
@@ -1510,6 +1532,15 @@ def verify_thanks_close_and_return(
             else:
                 return False, f"возврат на другой путь ({current_path} вместо {expected_path})"
 
+        if _online_beeline_root(return_url) and beeline_next.active(page):
+            if not _online_beeline_root(page.url):
+                return False, "после Thanks не открылась главная online-beeline.ru"
+            try:
+                if beeline_next.online_version(page, timeout_ms=NAV_GOTO_TIMEOUT_MS) != "Next":
+                    return False, "после Thanks изменилась версия online-beeline.ru"
+            except (PlaywrightError, AssertionError, RuntimeError) as exc:
+                return False, f"после Thanks адресная форма Next не готова ({type(exc).__name__})"
+
         region_sel = detect_visible_region_popup(page)
         if region_sel:
             return False, f"после возврата виден region-popup ({region_sel})"
@@ -1521,6 +1552,35 @@ def verify_thanks_close_and_return(
 # ---------------------------------------------------------------------------
 # Подсказки
 # ---------------------------------------------------------------------------
+
+def _pick_online_suggestion(page, form, field, kind, value, *, timeout_ms=6000):
+    """WordPress can return an HTML 404 instead of address suggestions."""
+    action = f"cf7_proxy_{kind}s"
+    items = form.locator(f"#{kind}-list .autocomplete-item").filter(visible=True)
+    pattern = re.compile(rf"^\s*{re.escape(value)}\s*$") if kind == "house" else value
+    item = items.filter(has_text=pattern).first
+
+    def matches(response):
+        url = urlsplit(response.url)
+        params = parse_qs(url.query)
+        return (url.path == "/wp-admin/admin-ajax.php" and params.get("action") == [action]
+                and params.get("query") == [value])
+
+    for attempt in range(1, 4):
+        try:
+            field.fill("", timeout=timeout_ms)
+            with page.expect_response(matches, timeout=timeout_ms) as event:
+                field.fill(value, timeout=timeout_ms)
+            response = event.value
+            print(f"  [SUGGEST] {action} {attempt}/3 HTTP {response.status}")
+            if not response.ok:
+                continue
+            item.click(timeout=timeout_ms)
+            return True
+        except PlaywrightError as exc:
+            print(f"  [SUGGEST] {action} {attempt}/3 {type(exc).__name__}")
+    return False
+
 
 def choose_first_suggestion(
     page: Page,
@@ -1948,6 +2008,7 @@ def fill_form(page: Page, container, form_type: str,
     cfg        = FORM_CONFIGS[form_type]
     no_house   = cfg.get("no_house", False)
     no_suggest = cfg.get("no_suggest", False)
+    online_wp = _online_beeline_root(page.url) and form_type in {"checkaddress", "connection"}
     street_local = container.locator(cfg["street"]).first
     if service_place_value:
         if not select_service_place_value(container, service_place_value):
@@ -1958,6 +2019,9 @@ def fill_form(page: Page, container, form_type: str,
         if street_local.count() == 0 or not street_local.is_visible():
             print(f"  [FORM] Address field not found ({cfg['street']})")
             return False
+
+        if online_wp:
+            return _pick_online_suggestion(page, container, street_local, "street", street_value)
 
         street_local.scroll_into_view_if_needed()
         street_local.click(force=True)
@@ -2134,7 +2198,10 @@ def fill_form(page: Page, container, form_type: str,
                         )
                         suggest_timeout = _house_suggest_timeout_ms(page, suggest_timeout)
 
-                        if _use_soft_house_retry(page, form_type):
+                        if online_wp:
+                            if not _pick_online_suggestion(page, container, house, "house", "1"):
+                                return False
+                        elif _use_soft_house_retry(page, form_type):
                             print(
                                 f"  [FORM] Soft house retry enabled for URL: "
                                 f"{_normalize_runtime_url(page.url or '')}"
@@ -2712,8 +2779,10 @@ def _run_popup_cycle(page: Page, buttons: list, base_url: str,
     no_confirmation_by_text = {}
 
     for num, entry in enumerate(buttons, 1):
-        if entry.get("beeline_card") and failed:
-            # Another tariff cannot confirm a failed Next card.
+        if failed and (entry.get("beeline_card") or (
+            _online_beeline_root(base_url) and expected_form_types == {"connection"}
+        )):
+            # Another tariff cannot confirm a failed card.
             break
         if stop_after_mts_internet_form_failure:
             print(
@@ -2972,9 +3041,18 @@ def _run_popup_cycle(page: Page, buttons: list, base_url: str,
             print(f"  [{label}] Пропуск формы: нет применимых вариантов для режима '{service_mode}'")
             continue
 
+        reopen_for_service = False
         for service_idx, service_value in enumerate(service_values, start=1):
             results.begin(reported_form_type, entry_point, service_value)
             service_label = service_value if service_value else "без выбора варианта"
+            if reopen_for_service:
+                form_type, container, reopen_status = reopen_target_popup(
+                    f"переоткрытие формы для варианта услуги ({service_label})"
+                )
+                if reopen_status != "ok":
+                    break
+            # A failed WordPress lookup can leave the street locked in this dialog.
+            reopen_for_service = _online_beeline_root(base_url)
             print(
                 f"  [{label}] Вариант submit {service_idx}/{len(service_values)}: {service_label}"
             )
@@ -3086,13 +3164,7 @@ def _run_popup_cycle(page: Page, buttons: list, base_url: str,
                 success += 1
                 successful_form_types.add(reported_form_type)
 
-            if service_idx < len(service_values):
-                results.begin(reported_form_type, entry_point, service_values[service_idx])
-                form_type, container, reopen_status = reopen_target_popup(
-                    f"переоткрытие формы для варианта услуги ({service_label})"
-                )
-                if reopen_status != "ok":
-                    break
+            reopen_for_service = True
 
     if fail_details:
         allure.attach(
@@ -3771,6 +3843,10 @@ def _find_presence_trigger(page: Page, form_type: str):
 
 
 def _presence_container_has_required_fields(container, form_type: str, page=None) -> bool:
+    if beeline_next.active(page):
+        return (container.count() == 1 and container.is_visible()
+                and container.locator(beeline_next.SUBMIT).count() == 1
+                and container.locator(beeline_next.SUBMIT).is_visible())
     effective_form_type = "connection" if form_type == "connection_cards" else form_type
     cfg = FORM_CONFIGS.get(effective_form_type)
     if not cfg:
@@ -3799,7 +3875,10 @@ def _presence_check_one_form(page: Page, base_url: str, form_type: str) -> tuple
         return True, "business presence-check skipped while business steps are disabled"
 
     effective_form_type = "connection" if form_type == "connection_cards" else form_type
-    if form_type == "connection_cards":
+    if beeline_next.active(page) and form_type == "checkaddress":
+        ok = _presence_container_has_required_fields(beeline_next.inline(page), form_type, page)
+        return ok, "Next inline address" if ok else "Next inline address widget is incomplete"
+    if form_type == "connection_cards" or (form_type == "connection" and beeline_next.active(page)):
         return entries.card_presence(sys.modules[__name__], page)
     if form_type == "undecided":
         if entries.undecided_form(page) is None:
@@ -3943,7 +4022,11 @@ def run_form_oriented_scenario(page: Page, cfg: dict):
 
         full_failures: list[str] = []
         with allure.step(f"Full functional check: {primary_form}"):
-            if primary_form == "checkaddress":
+            if primary_form == "checkaddress" and beeline_next.active(page):
+                success, failed, detail = process_checkaddress_form(page, base_url, allow_root_return_after_thanks=True)
+                if failed or not success:
+                    full_failures.append(detail or "Next inline address check failed")
+            elif primary_form == "checkaddress":
                 button = _find_presence_trigger(page, "checkaddress")
                 if button is None:
                     full_failures.append("trigger not found")

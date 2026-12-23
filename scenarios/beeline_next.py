@@ -1,4 +1,4 @@
-"""Desktop address widgets on beeline-internet.online Next."""
+"""Desktop address widgets on beeline-internet.online and online-beeline.ru Next."""
 import re
 
 from playwright.sync_api import Error, expect
@@ -6,10 +6,33 @@ from playwright.sync_api import Error, expect
 DIALOG = '[role="dialog"]:has(form input[aria-label="Мобильный телефон"])'
 ADDRESS = 'form:has(input[aria-label="Улица"]):has(input[aria-label="Дом"]):has(input[type=tel])'
 SUBMIT = 'button[type=submit]'
+INLINE = f'main {ADDRESS}:not([role=dialog] form)'
 
 
 def active(page):
     return getattr(page, "_beeline_next", False) is True
+
+
+def online_version(page, timeout_ms=10000):
+    """Use the active landing, not a stale analytics event or an extra debug navigation."""
+    modern = inline(page)
+    legacy = page.locator("form:has(.checkaddress_address_street):has(.checkaddress_address_phone)").filter(
+        visible=True).first
+    modern.or_(legacy).first.wait_for(state="visible", timeout=timeout_ms)
+    if modern.is_visible() == legacy.is_visible():
+        raise RuntimeError("online-beeline.ru: неоднозначная версия адресной формы")
+    if legacy.is_visible():
+        return "WordPress"
+
+    # The server renders working-looking fields before React handles input.
+    # Wait for the city control of this exact widget before banners or typing.
+    page.wait_for_function(
+        """selector => {
+            const form = [...document.querySelectorAll(selector)].find(f => f.getClientRects().length);
+            return typeof form?.querySelector('button[aria-label="Город"]')?.onclick === 'function';
+        }""", arg=INLINE, timeout=timeout_ms,
+    )
+    return "Next"
 
 
 def banners(page):
@@ -20,7 +43,7 @@ def banners(page):
 
 
 def inline(page):
-    return page.locator(f'main {ADDRESS}:not([role=dialog] form)').filter(visible=True).first
+    return page.locator(INLINE).filter(visible=True).first
 
 
 def cards(page, mobile):
