@@ -13,6 +13,7 @@ import time
 import sys
 import json
 from urllib.parse import quote, urlsplit, urlunsplit
+from dataclasses import dataclass
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 from site_configs import select_site_configs
@@ -26,6 +27,7 @@ from config.brand_scope import available_brand_scopes
 from alert_events import queue_alert_event
 from scenarios import form_entries as entries
 from scenarios import form_results as results
+from scenarios.mts_timing import timed
 
 try:
     # Avoid UnicodeEncodeError on Windows consoles with cp1251.
@@ -1066,6 +1068,7 @@ def close_popup_or_page(page: Page):
         pass
 
 
+@timed("navigation")
 def safe_goto(
     page: Page,
     url: str,
@@ -1090,7 +1093,8 @@ def safe_goto(
 
     for attempt in range(1, retries + 1):
         try:
-            response = page.goto(url, wait_until="domcontentloaded", timeout=goto_timeout_ms)
+            with timed("goto_attempt"):
+                response = page.goto(url, wait_until="domcontentloaded", timeout=goto_timeout_ms)
             page.wait_for_timeout(500)
 
             status = None
@@ -1145,6 +1149,7 @@ def _is_success_url(url: str) -> bool:
     return any(m in (url or "").lower() for m in SUCCESS_URL_MARKERS)
 
 
+@timed("confirmation")
 def wait_for_success_url(page: Page, timeout_ms: int = SUBMIT_CONFIRM_TIMEOUT_MS) -> bool:
     effective_timeout_ms = timeout_ms + (
         FIREFOX_SUBMIT_TIMEOUT_BONUS_MS if is_firefox_browser(page) else 0
@@ -1341,6 +1346,7 @@ def _wait_until_left_success_url(page: Page, timeout_ms: int = 6000) -> bool:
     return not _is_success_url(page.url)
 
 
+@timed("thanks_return")
 def verify_thanks_close_and_return(
     page: Page,
     return_url: str,
@@ -1365,7 +1371,8 @@ def verify_thanks_close_and_return(
 
         if _is_success_url(page.url):
             try:
-                page.go_back(wait_until="domcontentloaded", timeout=7000)
+                with timed("history_back"):
+                    page.go_back(wait_until="domcontentloaded", timeout=7000)
                 page.wait_for_timeout(500)
                 if _wait_until_left_success_url(page, timeout_ms=2500):
                     action = "go_back"
@@ -1421,6 +1428,7 @@ def verify_thanks_close_and_return(
 # Подсказки
 # ---------------------------------------------------------------------------
 
+@timed("suggestion")
 def choose_first_suggestion(
     page: Page,
     timeout_ms: int = SUGGEST_TIMEOUT_MS,
@@ -1819,9 +1827,63 @@ def _stabilize_form_before_retry(page: Page, container, form_type: str) -> str:
 # Заполнение формы
 # ---------------------------------------------------------------------------
 
+@dataclass
+class CardSelection:
+    service: str | None
+    street: str = ""
+    house: str = ""
+
+
+def _card_issue(submit, card: CardSelection) -> str:
+    """Validate the visible controls and the actual payload of this button's form."""
+    if not card.street or not card.house:
+        return "address"
+    return submit.evaluate(r"""(button, [street, house, phone, service]) => {
+        const form = button.form || button.closest('form');
+        if (!form) return 'form';
+        const data = new FormData(form);
+        for (const [name, value] of [['AddresStreet', street], ['AddresHouse', house], ['Phone', phone]]) {
+            const fields = [...form.elements].filter(e => e.name === name && !e.disabled && e.getClientRects().length);
+            const values = data.getAll(name);
+            if (fields.length !== 1 || values.length !== 1 || values[0] !== fields[0].value) return name;
+            if (name === 'Phone') {
+                if (![phone, '7' + phone].includes(values[0].replace(/\D/g, ''))) return name;
+            } else if (values[0].trim() !== value) return name;
+        }
+        if (service && data.get('Place') !== service) return 'Place';
+        return '';
+    }""", [card.street, card.house, PHONE_TEST_VALUE, card.service], timeout=3000)
+
+
+@timed("card_preflight")
+def _prepare_card(page, container, submit, card, has_name_field):
+    issue = _card_issue(submit, card)
+    if not issue:
+        return True
+    print(f"  [CARD] Поле {issue} изменилось, повторяем заполнение до отправки")
+    if issue != "Phone":
+        if not fill_form(page, container, "connection", has_name_field, card.service, card=card):
+            return False
+        issue = _card_issue(submit, card)
+    if issue == "Phone":
+        # A masked input may move the caret on click and lose the first digit.
+        phone = container.locator(FORM_CONFIGS["connection"]["phone"]).filter(visible=True)
+        if phone.count() != 1:
+            return False
+        phone.focus()
+        phone.select_text()
+        page.keyboard.insert_text("+7" + PHONE_TEST_VALUE)
+        phone.blur()
+        issue = _card_issue(submit, card)
+    if issue:
+        print(f"  [CARD] Поле {issue} не прошло повторную проверку, отправка отменена")
+    return not issue
+
+
+@timed("fill")
 def fill_form(page: Page, container, form_type: str,
               has_name_field: bool = False,
-              service_place_value: str | None = None) -> bool:
+              service_place_value: str | None = None, *, card: CardSelection | None = None) -> bool:
     cfg        = FORM_CONFIGS[form_type]
     no_house   = cfg.get("no_house", False)
     no_suggest = cfg.get("no_suggest", False)
@@ -1830,6 +1892,7 @@ def fill_form(page: Page, container, form_type: str,
         if not select_service_place_value(container, service_place_value):
             return False
 
+    @timed("street")
     def fill_street_and_pick() -> bool:
         street_value = _street_value_for_url(page)
         if street_local.count() == 0 or not street_local.is_visible():
@@ -2005,7 +2068,8 @@ def fill_form(page: Page, container, form_type: str,
                                     house,
                                 ).to_be_enabled(timeout=browser_timeout(page, 2500, 4000))
                         else:
-                            expect(house).to_be_enabled(timeout=house_enable_timeout)
+                            with timed("house_enabled"):
+                                expect(house).to_be_enabled(timeout=house_enable_timeout)
                         suggest_timeout = browser_timeout(
                             page, SUGGEST_TIMEOUT_MS, FIREFOX_SUGGEST_TIMEOUT_MS
                         )
@@ -2090,6 +2154,12 @@ def fill_form(page: Page, container, form_type: str,
                 print("  [FORM] House field did not activate after retry; mark form as not filled")
                 return False
 
+    if card is not None:
+        # The first suggested house can differ from the typed query (e.g. 31 for 1).
+        street = street_local.input_value(timeout=3000).strip()
+        card.street = street if _street_value_for_url(page).casefold() in street.casefold() else ""
+        card.house = container.locator(cfg["house"]).first.input_value(timeout=3000).strip()
+
     # Имя (только для RTK-сайтов, has_name_field=True)
     if has_name_field:
         # Поле Имя — ищем по placeholder или name атрибуту
@@ -2120,7 +2190,10 @@ def fill_form(page: Page, container, form_type: str,
     phone.scroll_into_view_if_needed()
     phone.click(force=True)
     phone_delay = browser_timeout(page, PHONE_INPUT_DELAY_MS, FIREFOX_PHONE_INPUT_DELAY_MS)
-    phone.press_sequentially(PHONE_TEST_VALUE, delay=phone_delay)
+    with timed("phone"):
+        # A refill of the address can leave a fully populated phone in place.
+        if card is None or sum(c.isdigit() for c in phone.input_value()) <= 1:
+            phone.press_sequentially(PHONE_TEST_VALUE, delay=phone_delay)
     if _is_beeline_runtime_url(page.url or ""):
         # Некоторые Beeline-CF7 маски валидируют номер только после blur / короткой паузы.
         # Это ближе к ручному сценарию и снижает ложные validation_failed на submit.
@@ -2146,6 +2219,7 @@ def fill_form(page: Page, container, form_type: str,
     return True
 
 
+@timed("submit_button")
 def find_submit(container, form_type: str):
     cfg    = FORM_CONFIGS[form_type]
     submit_selectors = [cfg["submit"]]
@@ -2163,17 +2237,22 @@ def find_submit(container, form_type: str):
     return None
 
 
+@timed("submit")
 def submit_with_confirmation(
     page: Page,
     container,
     form_type: str,
     timeout_ms: int = SUBMIT_CONFIRM_TIMEOUT_MS,
     attempts: int = 2,
+    *, card: CardSelection | None = None,
 ) -> bool:
     """
     Пытается отправить форму и дождаться подтверждения.
-    Делает повторную попытку submit при редких флаках no_confirmation.
+    Для карточек подключения допускается только один клик на услугу.
     """
+    # A missing redirect does not prove the lead was rejected.
+    if card is not None:
+        attempts = 1
     last_submit = find_submit(container, form_type)
     if last_submit is None:
         return False
@@ -2206,7 +2285,13 @@ def submit_with_confirmation(
         for attempt in range(1, attempts + 1):
             cf7_status = ""
             network_before = _snapshot_submit_network(page)
-            if form_type == "checkaddress":
+            if card is not None:
+                issue = _card_issue(last_submit, card)
+                if issue:
+                    print(f"  [CARD] Поле {issue} изменилось перед кликом, отправка отменена")
+                    return False
+                last_submit.click(timeout=5000)
+            elif form_type == "checkaddress":
                 if not entries.address_ready(last_submit, PHONE_TEST_VALUE):
                     return False
                 last_submit.click(timeout=5000)
@@ -2237,7 +2322,7 @@ def submit_with_confirmation(
             elif cf7_status:
                 print(f"  [SUBMIT] CF7 feedback status='{cf7_status}'")
 
-            if is_firefox_browser(page):
+            if card is None and is_firefox_browser(page):
                 page.wait_for_timeout(900)
                 network_probe = _snapshot_submit_network(page)
                 new_probe_requests = sorted(network_probe - network_before)
@@ -2397,6 +2482,7 @@ def resolve_checkaddress_container_after_click(page: Page, timeout_ms: int = 12_
     return detected_form, popup_container
 
 
+@timed("collect_buttons")
 def collect_popup_buttons(
     page: Page,
     *,
@@ -2574,6 +2660,7 @@ def _run_popup_cycle(page: Page, buttons: list, base_url: str,
     stop_after_mts_internet_form_failure = False
     site_label = base_url.replace("https://", "").replace("http://", "").strip("/")
     no_confirmation_by_text = {}
+    unconfirmed_card_services = set()
 
     for num, entry in enumerate(buttons, 1):
         if stop_after_mts_internet_form_failure:
@@ -2699,6 +2786,7 @@ def _run_popup_cycle(page: Page, buttons: list, base_url: str,
                 register_failure("click_failed", f"reopen after auto-profit | {err}")
                 return "failed"
 
+        @timed("reopen_popup")
         def reopen_target_popup(current_context: str):
             nav_ok_local, nav_critical_local, nav_reason_local = safe_goto(page, base_url)
             if not nav_ok_local:
@@ -2780,16 +2868,18 @@ def _run_popup_cycle(page: Page, buttons: list, base_url: str,
 
         try:
             btn = btn_locator_fn(page, entry)
-            entries.click(page, btn, entry)
-            page.wait_for_timeout(popup_click_settle_ms(page))
+            with timed("open_popup"):
+                entries.click(page, btn, entry)
+                page.wait_for_timeout(popup_click_settle_ms(page))
         except Exception as e:
             log_error("click_failed", page, site_label, extra=str(e)[:150])
             register_failure("click_failed", str(e).replace("\n", " ")[:180])
             continue
 
-        form_type, container = entries.wait_for_entry(
-            sys.modules[__name__], page, entry, form_hint, popup_wait_timeout_ms(page)
-        )
+        with timed("locate_popup"):
+            form_type, container = entries.wait_for_entry(
+                sys.modules[__name__], page, entry, form_hint, popup_wait_timeout_ms(page)
+            )
         if form_type is None:
             recover_status = recover_from_unexpected_profit("ожидание целевого попапа")
             if recover_status == "reopened":
@@ -2834,19 +2924,24 @@ def _run_popup_cycle(page: Page, buttons: list, base_url: str,
             continue
 
         for service_idx, service_value in enumerate(service_values, start=1):
+            if form_type == "connection" and service_value in unconfirmed_card_services:
+                print("  [CARD] Отправка уже была, пропускаем повтор через другую кнопку")
+                continue
             results.begin(reported_form_type, entry_point, service_value)
             service_label = service_value if service_value else "без выбора варианта"
             print(
                 f"  [{label}] Вариант submit {service_idx}/{len(service_values)}: {service_label}"
             )
 
+            is_card = trigger_kind == "connection_card" and form_type == "connection"
+            card = CardSelection(service_value) if is_card else None
             results.stage("fill")
             if not fill_form(
                 page,
                 container,
                 form_type,
                 has_name_field=has_name_field,
-                service_place_value=service_value,
+                service_place_value=service_value, card=card,
             ):
                 recover_status = recover_from_unexpected_profit(
                     f"заполнение целевой формы ({service_label})"
@@ -2864,7 +2959,7 @@ def _run_popup_cycle(page: Page, buttons: list, base_url: str,
                         container,
                         form_type,
                         has_name_field=has_name_field,
-                        service_place_value=service_value,
+                        service_place_value=service_value, card=card,
                     ):
                         pass
                     else:
@@ -2906,13 +3001,16 @@ def _run_popup_cycle(page: Page, buttons: list, base_url: str,
                     continue
 
             submit.scroll_into_view_if_needed()
+            if card is not None and not _prepare_card(page, container, submit, card, has_name_field):
+                register_failure("form_not_filled", f"card_preflight | service={service_label}")
+                continue
 
             if REALLY_SUBMIT:
                 return_url_before_submit = page.url or base_url
                 results.stage("confirmation")
                 ok = submit_with_confirmation(
                     page, container, form_type,
-                    timeout_ms=SUBMIT_CONFIRM_TIMEOUT_MS, attempts=2
+                    timeout_ms=SUBMIT_CONFIRM_TIMEOUT_MS, attempts=2, card=card
                 )
                 if ok:
                     print(f"  [{label}] ✅ Заявка принята ({service_label})")
@@ -2937,6 +3035,8 @@ def _run_popup_cycle(page: Page, buttons: list, base_url: str,
                 else:
                     log_error("no_confirmation", page, site_label, extra=f"service={service_label}")
                     register_failure("no_confirmation", f"service={service_label}")
+                    if card is not None:
+                        unconfirmed_card_services.add(service_value)
                     no_confirmation_by_text[text_key] = no_confirmation_by_text.get(text_key, 0) + 1
                     continue
             else:
@@ -3875,6 +3975,7 @@ def run_form_oriented_scenario(page: Page, cfg: dict):
     assert not presence_failures, f"[{site_label}] Form-oriented failures:\n{details}"
 
 
+@timed("url")
 def run_site_scenario(page: Page, cfg: dict):
     if str(cfg.get("_run_mode") or "legacy").strip().lower() == "form-oriented":
         run_form_oriented_scenario(page, cfg)

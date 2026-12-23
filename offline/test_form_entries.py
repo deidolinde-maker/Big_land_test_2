@@ -162,7 +162,18 @@ def test_card_suite_uses_real_card_and_never_submits_twice(page, brand, monkeypa
     monkeypatch.setattr(driver, "safe_goto", load)
     monkeypatch.setattr(driver, "popup_click_settle_ms", lambda _: 1)
     monkeypatch.setattr(driver, "popup_wait_timeout_ms", lambda _: 400)
-    monkeypatch.setattr(driver, "fill_form", Mock(return_value=True))
+
+    def fill_card(page, form, kind, **kwargs):
+        assert kind == "connection"
+        if brand == "mts":
+            card = kwargs["card"]
+            card.street, card.house = driver._street_value_for_url(page), "1"
+            form.locator("[name=AddresStreet]").fill(card.street)
+            form.locator("[name=AddresHouse]").fill(card.house)
+            form.locator("[name=Phone]").fill(driver.PHONE_TEST_VALUE)
+        return True
+
+    monkeypatch.setattr(driver, "fill_form", fill_card)
     monkeypatch.setattr(driver, "submit_with_confirmation", Mock(return_value=True))
     monkeypatch.setattr(driver, "verify_thanks_close_and_return", Mock(return_value=(True, "")))
     driver.run_form_oriented_scenario(page, {

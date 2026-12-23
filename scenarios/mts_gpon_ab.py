@@ -26,6 +26,7 @@ from config.brand_scope import available_brand_scopes
 from alert_events import queue_alert_event
 from scenarios import form_entries as entries
 from scenarios import form_results as results
+from scenarios.mts_timing import timed
 
 try:
     # Avoid UnicodeEncodeError on Windows consoles with cp1251.
@@ -1164,6 +1165,7 @@ def close_popup_or_page(page: Page):
         pass
 
 
+@timed("navigation")
 def safe_goto(
     page: Page,
     url: str,
@@ -1188,7 +1190,8 @@ def safe_goto(
 
     for attempt in range(1, retries + 1):
         try:
-            response = page.goto(url, wait_until="domcontentloaded", timeout=goto_timeout_ms)
+            with timed("goto_attempt"):
+                response = page.goto(url, wait_until="domcontentloaded", timeout=goto_timeout_ms)
             page.wait_for_timeout(500)
             refresh_mts_home_gpon_version(page, url)
 
@@ -1210,6 +1213,7 @@ def safe_goto(
                 page.wait_for_timeout(1500)
                 continue
 
+            page._gpon_navigation_failed = False
             print(f"  [NAV] {url}")
             return True, False, ""
         except Exception as e:
@@ -1244,6 +1248,7 @@ def _is_success_url(url: str) -> bool:
     return any(m in (url or "").lower() for m in SUCCESS_URL_MARKERS)
 
 
+@timed("confirmation")
 def wait_for_success_url(page: Page, timeout_ms: int = SUBMIT_CONFIRM_TIMEOUT_MS) -> bool:
     effective_timeout_ms = timeout_ms + (
         FIREFOX_SUBMIT_TIMEOUT_BONUS_MS if is_firefox_browser(page) else 0
@@ -1455,6 +1460,7 @@ def _landing_ready(page: Page) -> bool:
         return False
 
 
+@timed("thanks_return")
 def verify_thanks_close_and_return(
     page: Page,
     return_url: str,
@@ -1479,7 +1485,8 @@ def verify_thanks_close_and_return(
 
         if _is_success_url(page.url):
             try:
-                page.go_back(wait_until="domcontentloaded", timeout=7000)
+                with timed("history_back"):
+                    page.go_back(wait_until="domcontentloaded", timeout=7000)
                 page.wait_for_timeout(500)
                 if _wait_until_left_success_url(page, timeout_ms=2500):
                     action = "go_back"
@@ -1496,9 +1503,11 @@ def verify_thanks_close_and_return(
             print(f"  [THANKS] Восстановление исходной страницы после {action}")
             ok, _, reason = safe_goto(page, return_url, retries=2, goto_timeout_ms=15000)
             if not ok:
+                page._gpon_navigation_failed = True
                 return False, f"не удалось восстановить страницу: {reason}"
             action = "goto_return_url"
             if not _landing_ready(page):
+                page._gpon_navigation_failed = True
                 return False, "адресная форма не готова после восстановления страницы"
         if not _on_landing(page, return_url, allow_root_return):
             return False, "неверный адрес после возврата"
@@ -1514,6 +1523,7 @@ def verify_thanks_close_and_return(
 # Подсказки
 # ---------------------------------------------------------------------------
 
+@timed("suggestion")
 def choose_first_suggestion(
     page: Page,
     timeout_ms: int = SUGGEST_TIMEOUT_MS,
@@ -1912,6 +1922,7 @@ def _stabilize_form_before_retry(page: Page, container, form_type: str) -> str:
 # Заполнение формы
 # ---------------------------------------------------------------------------
 
+@timed("fill")
 def fill_form(page: Page, container, form_type: str,
               has_name_field: bool = False,
               service_place_value: str | None = None) -> bool:
@@ -1925,6 +1936,7 @@ def fill_form(page: Page, container, form_type: str,
         if not select_service_place_value(container, service_place_value):
             return False
 
+    @timed("street")
     def fill_street_and_pick() -> bool:
         street_value = _street_value_for_url(page)
         if street_local.count() == 0 or not street_local.is_visible():
@@ -2100,7 +2112,8 @@ def fill_form(page: Page, container, form_type: str,
                                     house,
                                 ).to_be_enabled(timeout=browser_timeout(page, 2500, 4000))
                         else:
-                            expect(house).to_be_enabled(timeout=house_enable_timeout)
+                            with timed("house_enabled"):
+                                expect(house).to_be_enabled(timeout=house_enable_timeout)
                         suggest_timeout = browser_timeout(
                             page, SUGGEST_TIMEOUT_MS, FIREFOX_SUGGEST_TIMEOUT_MS
                         )
@@ -2215,7 +2228,8 @@ def fill_form(page: Page, container, form_type: str,
     phone.scroll_into_view_if_needed()
     phone.click(force=True)
     phone_delay = browser_timeout(page, PHONE_INPUT_DELAY_MS, FIREFOX_PHONE_INPUT_DELAY_MS)
-    phone.press_sequentially(PHONE_TEST_VALUE, delay=phone_delay)
+    with timed("phone"):
+        phone.press_sequentially(PHONE_TEST_VALUE, delay=phone_delay)
     if _is_beeline_runtime_url(page.url or ""):
         # Некоторые Beeline-CF7 маски валидируют номер только после blur / короткой паузы.
         # Это ближе к ручному сценарию и снижает ложные validation_failed на submit.
@@ -2241,6 +2255,7 @@ def fill_form(page: Page, container, form_type: str,
     return True
 
 
+@timed("submit_button")
 def find_submit(container, form_type: str, page: Page | None = None):
     cfg    = form_config_for_page(page, form_type)
     submit_selectors = [cfg["submit"]]
@@ -2258,6 +2273,7 @@ def find_submit(container, form_type: str, page: Page | None = None):
     return None
 
 
+@timed("submit")
 def submit_with_confirmation(
     page: Page,
     container,
@@ -2500,6 +2516,7 @@ def resolve_checkaddress_container_after_click(page: Page, timeout_ms: int = 12_
     return detected_form, popup_container
 
 
+@timed("collect_buttons")
 def collect_popup_buttons(
     page: Page,
     *,
@@ -2802,6 +2819,7 @@ def _run_popup_cycle(page: Page, buttons: list, base_url: str,
                 register_failure("click_failed", f"reopen after auto-profit | {err}")
                 return "failed"
 
+        @timed("reopen_popup")
         def reopen_target_popup(current_context: str):
             nav_ok_local, nav_critical_local, nav_reason_local = safe_goto(page, base_url)
             if not nav_ok_local:
@@ -2883,16 +2901,18 @@ def _run_popup_cycle(page: Page, buttons: list, base_url: str,
 
         try:
             btn = btn_locator_fn(page, entry)
-            entries.click(page, btn, entry)
-            page.wait_for_timeout(popup_click_settle_ms(page))
+            with timed("open_popup"):
+                entries.click(page, btn, entry)
+                page.wait_for_timeout(popup_click_settle_ms(page))
         except Exception as e:
             log_error("click_failed", page, site_label, extra=str(e)[:150])
             register_failure("click_failed", str(e).replace("\n", " ")[:180])
             continue
 
-        form_type, container = entries.wait_for_entry(
-            sys.modules[__name__], page, entry, form_hint, popup_wait_timeout_ms(page)
-        )
+        with timed("locate_popup"):
+            form_type, container = entries.wait_for_entry(
+                sys.modules[__name__], page, entry, form_hint, popup_wait_timeout_ms(page)
+            )
         if form_type is None:
             recover_status = recover_from_unexpected_profit("ожидание целевого попапа")
             if recover_status == "reopened":
@@ -3258,6 +3278,7 @@ def process_inline_connection_form(
     return 1, 0, None, {"connection"}
 
 
+@timed("locate_undecided")
 def _wait_for_undecided(page: Page, base_url: str, timeout_ms: int = 5000):
     deadline = time.monotonic() + timeout_ms / 1000
     while _on_landing(page, base_url):
@@ -3284,20 +3305,52 @@ def process_inline_undecided_form(
     print("\n[INLINE-UNDECIDED] Проверка inline-формы undecided")
     if _use_mts_next_locators(page):
         return 0, 0, None, set()
+    # A navigation timeout can leave the original renderer unresponsive.
+    # Do not call count(), evaluate() or screenshot() on that document.
+    if getattr(page, "_gpon_navigation_failed", False):
+        return _recover_undecided(page, base_url, has_name_field, allow_root_return_after_thanks)
+
     container = _wait_for_undecided(page, base_url)
     if container is None:
-        # Thanks can return to the root instead of the requested city.
-        print(f"  [INLINE-UNDECIDED] Повторно открываем {base_url} перед поиском формы")
+        # Thanks may legitimately lead to the root instead of the city.
         results.stage("navigation")
         ok, _, reason = safe_goto(page, base_url, retries=2)
-        if not ok or not _on_landing(page, base_url):
-            return 0, 1, reason or "неверная страница для undecided", {"undecided"}
+        if not ok:
+            page._gpon_navigation_failed = True
+            print(f"  [INLINE-UNDECIDED] Ошибка навигации: {results.clean_detail(reason)}")
+            return _recover_undecided(page, base_url, has_name_field, allow_root_return_after_thanks)
+        if not _on_landing(page, base_url):
+            return 0, 1, "неверная страница для undecided", {"undecided"}
         close_overlays(page)
         container = _wait_for_undecided(page, base_url)
         if container is None:
-            print("  [INLINE-UNDECIDED] Не найдена единственная видимая форма со всеми полями")
             return 0, 0, None, set()
+    return _run_undecided(page, base_url, container, has_name_field, allow_root_return_after_thanks)
 
+
+@timed("undecided_new_tab")
+def _recover_undecided(page, base_url, has_name_field, allow_root_return_after_thanks):
+    # Only the pending inline form is eligible. Keep the previous return_failed event.
+    results.stage("navigation")
+    print("  [INLINE-UNDECIDED] Открываем город в новой вкладке текущей сессии")
+    fresh = page.context.new_page()
+    try:
+        ok, _, reason = safe_goto(fresh, base_url, retries=1, goto_timeout_ms=15000)
+        if not ok or not _on_landing(fresh, base_url):
+            return 0, 1, reason or "неверный город в новой вкладке", {"undecided"}
+        if _use_mts_next_locators(fresh):
+            return 0, 1, "в новой вкладке изменилась версия GPON", {"undecided"}
+        close_overlays(fresh)
+        results.stage("locate")
+        container = _wait_for_undecided(fresh, base_url)
+        if container is None:
+            return 0, 1, "undecided не найдена в новой вкладке", {"undecided"}
+        return _run_undecided(fresh, base_url, container, has_name_field, allow_root_return_after_thanks)
+    finally:
+        fresh.close()
+
+
+def _run_undecided(page, base_url, container, has_name_field, allow_root_return_after_thanks):
     results.stage("fill")
     filled = fill_form(page, container, "undecided", has_name_field=has_name_field)
     if not filled:
@@ -4026,6 +4079,7 @@ def run_form_oriented_scenario(page: Page, cfg: dict):
     assert not presence_failures, f"[{site_label}] Form-oriented failures:\n{details}"
 
 
+@timed("url")
 def run_site_scenario(page: Page, cfg: dict):
     if str(cfg.get("_run_mode") or "legacy").strip().lower() == "form-oriented":
         run_form_oriented_scenario(page, cfg)

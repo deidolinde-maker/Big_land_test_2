@@ -16,7 +16,7 @@ INLINE = """<form><input name="AddresStreet"><input name="AddresHouse">
 
 @pytest.fixture
 def page(browser):
-    p = browser.new_page(service_workers="block")
+    p = browser.new_context(service_workers="block").new_page()
     p.route("**/*", lambda r: r.fulfill(content_type="text/html", body=LANDING))
     p.set_default_timeout(1500)
     yield p
@@ -133,3 +133,38 @@ def test_failed_return_keeps_failure_and_reopens_card_for_second_service(page, m
     assert gpon.entries.click.call_count == gpon.submit_with_confirmation.call_count == 2
     assert [c.args[0] for c in gpon.results.event.call_args_list] == [
         "confirmed", "return_failed", "confirmed"]
+
+
+@pytest.mark.parametrize("mode", ["legacy", "next", "navigation_failed"])
+def test_recover_undecided_in_same_context_without_touching_stuck_tab(page, monkeypatch, mode):
+    page.goto(THANKS)
+    monkeypatch.setattr(page, "go_back", Mock(side_effect=Error("timeout")))
+    goto = gpon.safe_goto
+
+    def navigate(target, url, **kwargs):
+        if target is page or mode == "navigation_failed":
+            return False, True, "timeout"
+        return goto(target, url, **kwargs)
+
+    monkeypatch.setattr(gpon, "safe_goto", navigate)
+    assert not gpon.verify_thanks_close_and_return(page, CITY)[0]
+    monkeypatch.setattr(page, "locator", Mock(side_effect=AssertionError("stale tab")))
+    html = LANDING + INLINE if mode == "legacy" else "<input data-testid='mts-address-street-input'>"
+    page.context.route("**/*", lambda r: r.fulfill(content_type="text/html", body=html))
+    monkeypatch.setattr(gpon, "close_overlays", Mock())
+    monkeypatch.setattr(gpon, "REALLY_SUBMIT", False)
+    monkeypatch.setattr(gpon, "fill_form", Mock(return_value=True))
+    monkeypatch.setattr(gpon, "submit_with_confirmation", Mock())
+    result = gpon.process_inline_undecided_form(page, CITY)
+    assert page.context.pages == [page]
+    page.locator.assert_not_called()
+    gpon.submit_with_confirmation.assert_not_called()
+    if mode == "legacy":
+        assert result[:2] == (1, 0)
+        gpon.fill_form.assert_called_once()
+        target, _, kind = gpon.fill_form.call_args.args
+        assert target is not page and target.context is page.context and target.is_closed()
+        assert kind == "undecided"
+    else:
+        assert result[:2] == (0, 1)
+        gpon.fill_form.assert_not_called()

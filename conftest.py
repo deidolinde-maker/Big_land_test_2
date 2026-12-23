@@ -297,7 +297,7 @@ def pytest_runtest_makereport(item, call):
             except Exception:
                 item._page_video = None
 
-        if report.failed and page is not None:
+        if report.failed and page is not None and not getattr(page, "_gpon_navigation_failed", False):
             try:
                 screenshot = page.screenshot(full_page=True)
                 allure.attach(
