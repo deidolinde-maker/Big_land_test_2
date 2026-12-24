@@ -1,0 +1,6 @@
+node {
+    properties([disableConcurrentBuilds(), pipelineTriggers([cron('TZ=Europe/Moscow\n35 2 * * *')])])
+    checkout scm
+    def pipeline = load 'jenkins/landing_checks.groovy'
+    pipeline.runChecks('ui_checks', 'phones')
+}

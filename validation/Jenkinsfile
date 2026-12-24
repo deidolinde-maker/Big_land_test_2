@@ -1,0 +1,6 @@
+node {
+    properties([disableConcurrentBuilds(), pipelineTriggers([cron('TZ=Europe/Moscow\n10 2 * * *')])])
+    checkout scm
+    def pipeline = load 'jenkins/landing_checks.groovy'
+    pipeline.runChecks('validation', 'registry')
+}
