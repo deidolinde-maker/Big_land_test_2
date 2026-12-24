@@ -25,7 +25,7 @@ from config.url_loader import (
 )
 from config.brand_scope import available_brand_scopes
 from alert_events import queue_alert_event
-from scenarios import beeline_next
+from scenarios import beeline_next, wp_routing
 from scenarios import form_entries as entries
 from scenarios import form_results as results
 
@@ -152,6 +152,8 @@ def _bind_online_version(page: Page) -> None:
     previous = getattr(page, "_online_beeline_version", None)
     if previous and previous != version:
         pytest.fail(f"online-beeline.ru: сменилась версия в рамках одной сессии ({previous} → {version})")
+    if version == "WordPress":
+        page._wp_routing = wp_routing.snapshot(page)
     page._online_beeline_version = version
     page._beeline_next = version == "Next"
     if not previous:
@@ -1563,22 +1565,34 @@ def _pick_online_suggestion(page, form, field, kind, value, *, timeout_ms=6000):
     def matches(response):
         url = urlsplit(response.url)
         params = parse_qs(url.query)
-        return (url.path == "/wp-admin/admin-ajax.php" and params.get("action") == [action]
+        return (response.request.method == "GET" and url.scheme == "https"
+                and url.netloc == wp_routing.HOST and url.path == "/wp-admin/admin-ajax.php"
+                and params.get("action") == [action]
                 and params.get("query") == [value])
 
-    for attempt in range(1, 4):
+    limit = 3
+    for attempt in range(1, 6):
+        if attempt > limit:
+            break
         try:
+            if attempt > 1:
+                page.wait_for_timeout(min(500 * (attempt - 1), 1500))
             field.fill("", timeout=timeout_ms)
             with page.expect_response(matches, timeout=timeout_ms) as event:
                 field.fill(value, timeout=timeout_ms)
             response = event.value
-            print(f"  [SUGGEST] {action} {attempt}/3 HTTP {response.status}")
-            if not response.ok:
+            if response.status == 404 and wp_routing.recover(page, getattr(page, "_wp_routing", ()), response):
+                limit = 5
+            print(f"  [SUGGEST] {action} {attempt}/{limit} HTTP {response.status}")
+            if response.status == 404:
                 continue
+            if response.status != 200:
+                return False
             item.click(timeout=timeout_ms)
             return True
         except PlaywrightError as exc:
-            print(f"  [SUGGEST] {action} {attempt}/3 {type(exc).__name__}")
+            print(f"  [SUGGEST] {action} {attempt}/{limit} {type(exc).__name__}")
+            return False
     return False
 
 

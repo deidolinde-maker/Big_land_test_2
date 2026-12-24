@@ -138,3 +138,36 @@ def test_wordpress_failed_address_reopens_same_tariff_for_next_service(landing, 
     assert [c.args[1] for c in locate.call_args_list] == [entry, entry]
     assert [c.args[1] for c in fill.call_args_list] == forms
     assert [c.kwargs["service_place_value"] for c in fill.call_args_list] == ["В квартиру", "В частный дом"]
+
+
+@pytest.mark.parametrize("failures,expected", [(1, True), (3, True), (5, False)])
+def test_next_404_only_recovers_wp_lookup(landing, monkeypatch, failures, expected):
+    landing.set_content(LEGACY + """<div id="house-list"></div>
+        <script>
+         const form = document.querySelector('form');
+         form.append(document.querySelector('#house-list'));
+         form.querySelector('.checkaddress_address_house').oninput = async e => {
+            if (!e.target.value) return;
+            const r = await fetch('/wp-admin/admin-ajax.php?action=cf7_proxy_houses&query=' + e.target.value);
+            if (r.ok) document.querySelector('#house-list').innerHTML =
+                '<div class="autocomplete-item">1</div>';
+         };
+        </script>""")
+    landing.context.add_cookies([dict(name="ab_assignment", value="wp", url=URL)])
+    beeline._bind_online_version(landing)
+    landing.context.clear_cookies(name="ab_assignment")
+    observed = []
+
+    def handle(route):
+        assert route.request.method == "GET"
+        observed.append("ab_assignment=wp" in (route.request.header_value("cookie") or ""))
+        if len(observed) <= failures:
+            return route.fulfill(status=404, content_type="text/html", headers={"vary": "RSC, Next-Router-State-Tree"})
+        route.fulfill(json={"data": []})
+
+    landing.route("**/admin-ajax.php?*", handle)
+    monkeypatch.setattr(landing, "wait_for_timeout", lambda _: None)
+    form = landing.locator("form")
+    field = form.locator(".checkaddress_address_house")
+    assert beeline._pick_online_suggestion(landing, form, field, "house", "1", timeout_ms=1500) is expected
+    assert observed == [False] + [True] * (failures + int(expected) - 1)
