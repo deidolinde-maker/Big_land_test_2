@@ -70,6 +70,88 @@ def verify_phone(field, number, data):
         raise Incomplete("Маска изменила тестовый номер")
 
 
+STREET_RESPONSE_MS = 18000
+STREET_RENDER_MS = 5000
+
+
+def choose_barnaul_street(form, field, case, data):
+    """Observe the Barnaul CF7 proxy and the matching option in this form only."""
+    query = street_query(form.page, case)
+    origin = urlsplit(case.url)
+    city = origin.hostname.split(".")[0]
+    trace = data["street_lookup"] = {"request_seen": False}
+
+    def matches(request):
+        url = urlsplit(request.url)
+        params = parse_qs(url.query)
+        return (request.method == "GET" and url[:2] == origin[:2]
+                and url.path == "/wp-admin/admin-ajax.php"
+                and params.get("action") == ["cf7_proxy_streets"]
+                and params.get("query") == [query])
+
+    def record(request):
+        if matches(request):
+            trace["request_seen"] = True
+
+    def fail(reason):
+        data["reason"] = reason
+        raise AssertionError(reason)
+
+    page = form.page
+    page.on("request", record)
+    try:
+        with page.expect_response(lambda r: matches(r.request), timeout=STREET_RESPONSE_MS) as pending:
+            type_value(field, query)
+            if field.input_value() != query:
+                fail("Поле улицы изменило введённый запрос")
+        response = pending.value
+    except PlaywrightTimeout:
+        if trace["request_seen"]:
+            raise Incomplete("Нет ответа на запрос подсказок улицы") from None
+        fail("После ввода улицы запрос подсказок не появился")
+    finally:
+        page.remove_listener("request", record)
+
+    trace["http_status"] = response.status
+    if not response.ok:
+        fail("Ошибка сервиса подсказок улицы")
+    try:
+        payload = response.json()
+    except (Error, ValueError):
+        fail("Не удалось прочитать ответ подсказок улицы")
+    if (not isinstance(payload, dict) or payload.get("error") or payload.get("success") is False
+            or not isinstance(payload.get("data"), list)):
+        fail("Некорректный ответ подсказок улицы")
+    rows = payload["data"]
+    trace["count"] = len(rows)
+    street_ids = set()
+    for row in rows:
+        street = row.get("data") if isinstance(row, dict) else None
+        if (isinstance(street, dict) and street.get("region_url") == city
+                and query.casefold() in str(street.get("full", "")).casefold()
+                and re.fullmatch(r"[1-9]\d*", str(street.get("street_id")))):
+            street_ids.add(str(street["street_id"]))
+    trace["matches"] = len(street_ids)
+    if not street_ids:
+        fail("Нет подходящей улицы в ответе для выбранного города")
+    option = (form.locator("#street-list .autocomplete-item").filter(visible=True)
+              .filter(has_text=query).filter(has_text=case.region).first)
+    try:
+        expect(option).to_be_visible(timeout=STREET_RENDER_MS)
+    except AssertionError:
+        fail("Улица есть в ответе, но нет подсказки в форме")
+    if field.input_value() != query:
+        fail("Запрос улицы изменился до выбора подсказки")
+    option.click()
+    selected = form.locator('[name="IStreet"]')
+    try:
+        expect(selected).to_have_value(re.compile("^(?:" + "|".join(sorted(street_ids)) + ")$"))
+        expect(field).to_have_value(re.compile(re.escape(query), re.I))
+    except AssertionError:
+        fail("Выбранная улица не соответствует подсказкам")
+    trace["selected"] = True
+
+
 def choose(form, fields, key, version, case):
     field = fields[key]
     type_value(field, street_query(form.page, case) if key == "street" else "1")
@@ -161,7 +243,10 @@ def exercise(page, case, observer, data, capture, form, fields):
     if key != "phone":
         enter_phone(fields["phone"], case, number, data, observer)
     if key != "street":
-        choose(form, fields, "street", version, case)
+        if version == "WordPress" and urlsplit(case.url).hostname == "barnaul.mts-home.online":
+            choose_barnaul_street(form, fields["street"], case, data)
+        else:
+            choose(form, fields, "street", version, case)
     if key == "phone":
         choose(form, fields, "house", version, case)
         enter_phone(fields["phone"], case, number, data, observer)

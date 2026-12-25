@@ -1,19 +1,34 @@
 """Read the hit target without disabling overlays or changing page styles."""
 
 
-def obstruction(locator):
-    return locator.evaluate("""el => {
-        const r = el.getBoundingClientRect();
-        const top = document.elementFromPoint(r.left+r.width/2, r.top+r.height/2);
-        if (!top) return 'вне окна';
-        if (el.contains(top)) return null;
-        if (top.closest('.t886')) return 'панель Tilda';
-        for (let node=top; node; node=node.parentElement) {
-            if (['fixed','sticky'].includes(getComputedStyle(node).position))
-                return 'плавающая панель';
+def obstruction(locator, *, evidence=None):
+    # A wrapped inline link can have its bounding-box centre in unrelated text.
+    # Require a hit on EVERY rendered fragment. Buttons retain their centre check.
+    result = locator.evaluate("""el => {
+        const rects = el.matches('a') ? [...el.getClientRects()].filter(r => r.width && r.height)
+                                     : [el.getBoundingClientRect()];
+        const blocked = [];
+        for (const [i,r] of rects.entries()) {
+            const top = document.elementFromPoint(r.left+r.width/2, r.top+r.height/2);
+            if (top && el.contains(top)) continue;
+            let reason = top ? 'другой элемент' : 'вне окна';
+            if (top?.closest('.t886')) reason = 'панель Tilda';
+            else for (let node=top; node; node=node.parentElement) {
+                if (['fixed','sticky'].includes(getComputedStyle(node).position)) {
+                    reason = 'плавающая панель';
+                    break;
+                }
+            }
+            blocked.push({fragment:i+1, reason, tag:top?.tagName || null});
         }
-        return 'другой элемент';
+        return {fragments:rects.length, blocked_fragments:blocked};
     }""")
+    if evidence is not None:
+        evidence.update(result)
+    if not result["fragments"]:
+        return "вне окна"
+    blocked = result["blocked_fragments"]
+    return blocked[0]["reason"] if blocked else None
 
 
 def center_in_view(locator):

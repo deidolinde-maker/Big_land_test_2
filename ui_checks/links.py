@@ -160,6 +160,8 @@ def report_numbers(data):
             lines.append(f"{blocks[row['block']]} · поверх ссылки — {row['obstruction']}")
         if row.get("cookie_dismissed"):
             lines.append("Баннер cookies Tilda закрыт кнопкой OK, ссылка проверена повторно")
+        if row.get("fragments", 0) > 1:
+            lines.append(f"Частей ссылки: {row['fragments']}, перекрыто: {len(row['blocked_fragments'])}")
         if row.get("click_error"):
             ui = row["click_error"]
         lines.append(f"{blocks[row['block']]} · HTML {row['expected_html'] or '—'} → "
@@ -191,14 +193,15 @@ def check_click(link):
             if covered == "панель Tilda":
                 info["cookie_dismissed"] = dismiss_tilda_cookie(link.page)
             center_in_view(link)
-        # Playwright may scroll to a different point. Verify the actual centre too.
+        # Trial may scroll or target just the first line. Check every fragment afterwards.
         link.click(trial=True, timeout=4000)
-        blocked = obstruction(link)
+        blocked = obstruction(link, evidence=info)
         if blocked:
             info["click_error"] = "перекрыта" if blocked != "вне окна" else blocked
             info["remaining_obstruction"] = blocked
     except PlaywrightTimeout:
-        blocked = obstruction(link)
+        blocked = obstruction(link, evidence=info)
+        info["trial_timeout"] = True
         info["remaining_obstruction"] = blocked
         info["click_error"] = ("вне окна" if blocked == "вне окна" else
                                "перекрыта" if blocked else "тайм-аут проверки ссылки")

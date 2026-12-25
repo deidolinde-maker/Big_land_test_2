@@ -1,6 +1,6 @@
 """Regression cases for the two CF7 transports and delayed phone masks."""
 from types import SimpleNamespace
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 import pytest
 
@@ -116,6 +116,70 @@ def floating_bar(permanent=False):
     </style><aside>Быстрое подключение</aside>""".replace("TOP", top)
 
 
+def barnaul_browser(browser, sent, mode="ok"):
+    # Show a stale suggestion in a different list before the actual answer.
+    script = AJAX_SCRIPT + PREFIX + """<script>
+    const streetInput = document.querySelector('#street');
+    const list = document.querySelector('#street-list');
+    const wrong = document.createElement('div');
+    wrong.className = 'autocomplete-item';
+    wrong.textContent = 'Ленина Барнаул';
+    wrong.onclick = () => document.body.innerHTML = '';
+    list.before(wrong);
+    streetInput.oninput = async () => {
+        if (streetInput.value !== 'Ленина' || 'MODE' === 'no_request') return;
+        await fetch('/wp-admin/admin-ajax.php?action=cf7_proxy_streets&query=Лен');
+        await fetch('/wp-admin/admin-ajax.php?action=cf7_proxy_streets&query=Ленина');
+        if ('MODE' === 'hidden') return;
+        setTimeout(() => {
+            wrong.remove();
+            const option = list.firstElementChild;
+            option.textContent = 'пр-кт Ленина г Барнаул';
+            list.hidden = false;
+            option.onclick = () => {
+                document.forms[0].IStreet.value = 'MODE' === 'wrong_id' ? '9' : '5';
+                list.hidden = true;
+                document.querySelector('#house').readOnly = false;
+            };
+        }, 100);
+    };
+    </script>""".replace("MODE", mode)
+    fake = synthetic(browser, ["WordPress"], sent, script)
+
+    def new_context(**kwargs):
+        ctx = fake.new_context(**kwargs)
+
+        def streets(route):
+            row = {"data": {"street_id": 5, "full": "Ленина пр-кт",
+                            "region_url": "other" if mode == "wrong_city" else "barnaul"}}
+            rows = [] if mode == "empty" or "Ленина" not in unquote(route.request.url) else [row]
+            route.fulfill(status=503 if mode == "http" else 200, json={"data": rows})
+
+        ctx.route("**/admin-ajax.php?action=cf7_proxy_streets&*", streets)
+        return ctx
+    return SimpleNamespace(new_context=new_context)
+
+
+@pytest.mark.parametrize("mode,reason", [
+    ("no_request", "запрос подсказок не появился"),
+    ("http", "Ошибка сервиса"),
+    ("empty", "Нет подходящей улицы"),
+    ("wrong_city", "Нет подходящей улицы"),
+    ("hidden", "нет подсказки в форме"),
+    ("wrong_id", "не соответствует подсказкам"),
+])
+def test_barnaul_street_failure_before_submission(browser, monkeypatch, mode, reason):
+    from validation import address_flow
+    monkeypatch.setattr(address_flow, "STREET_RESPONSE_MS", 2500)
+    monkeypatch.setattr(address_flow, "STREET_RENDER_MS", 600)
+    case = next(c for c in registry_cases("mts") if "barnaul" in c.url and c.field == "phone")
+    data, sent = {}, []
+    with pytest.raises(AssertionError, match=reason):
+        run_validation(barnaul_browser(browser, sent, mode), case, 1, data, lambda _: None)
+    assert not data["clicked"] and not sent and not data["attempts"]
+    assert data["street_lookup"]["request_seen"] == (mode != "no_request")
+
+
 def skipped_mts():
     # Profiles assigned to the 20 cases in Jenkins build 2, independent of today's A/B draw.
     yield from ((c, "WordPress") for c in registry_cases("mts"))
@@ -133,13 +197,18 @@ def skipped_mts():
 ])
 def test_mts_mask_and_floating_bar(browser, monkeypatch, case, version):
     sent, data = [], {}
-    if version == "WordPress":
+    if "barnaul" in case.url and case.field != "street":
+        fake = barnaul_browser(browser, sent)
+    elif version == "WordPress":
         fake = synthetic(browser, ["WordPress"], sent, AJAX_SCRIPT + PREFIX)
     else:
         monkeypatch.setattr(fixtures, "NEXT", mts_next_html())
         fake = synthetic(browser, ["Next"], sent, SCRIPT + floating_bar())
     run_validation(fake, case, 1, data, lambda _: None)
     assert data["actual_version"] == version and data["phone_entries"] == 1
+    if "barnaul" in case.url and case.field != "street":
+        assert data["street_lookup"] == dict(request_seen=True, http_status=200,
+                                              count=1, matches=1, selected=True)
     assert data["clicked"] and data["visible_error"]
     if version == "WordPress":
         assert data["phone_after_blur"]["digits"] == (10 if case.field == "phone" else 11)

@@ -129,6 +129,33 @@ def test_footer_under_overlay(observe, permanent):
         assert result["tracking_status"] == "ui_error" and footer["click_error"] in result["reason"]
 
 
+@pytest.mark.parametrize("cover", [0, 1, 2])
+def test_wrapped_footer_requires_both_fragments(observe, cover):
+    # The centre of the bounding box is unrelated footer text between the lines.
+    html = line(PHONE) + line(PHONE, "footer")
+    dom = line(PHONE) + f"""<style>
+        footer {{width:32ch; font:16px/24px monospace}}
+    </style><footer>{'x'*26} <a class=PHONE href="tel:{PHONE}">{PHONE[:3]} {PHONE[3:]}</a></footer>
+    <script>
+      const el = document.querySelector('footer a');
+      const rect = el.getClientRects()[{cover}-1];
+      if (rect) {{
+        const layer = document.createElement('aside');
+        Object.assign(layer.style, {{position:'fixed', top:rect.top+'px', left:rect.left+'px',
+            width:rect.width+'px', height:rect.height+'px', zIndex:50}});
+        document.body.append(layer);
+      }}
+    </script>"""
+    result = observe(html, dom, error=AssertionError if cover else None)
+    footer = result["observed"][-1]
+    assert footer["fragments"] == 2 and footer["consistent"]
+    assert footer["ui_ok"] == (not cover)
+    assert [x["fragment"] for x in footer["blocked_fragments"]] == ([cover] if cover else [])
+    if cover:
+        assert footer["remaining_obstruction"] == "плавающая панель"
+        assert result["tracking_status"] == "ui_error"
+
+
 @pytest.mark.parametrize("mode", ["dismissible", "stuck", "unrelated"])
 def test_second_footer_tilda_banner(observe, mode):
     html = line(PHONE) + line(PHONE, "footer") + line(PHONE, "footer")
