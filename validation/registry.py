@@ -7,6 +7,7 @@ from playwright.sync_api import expect
 from config.brand_scope import available_brand_scopes
 from config.url_loader import build_site_configs_from_brand_scope
 from landing_checks.runtime import Case, Incomplete
+from landing_checks.visibility import center_in_view, obstruction
 from scenarios import beeline_next
 from ui_checks.config import CITIES
 from validation.beeline_ab import FIELDS, SITE_VERSIONS, ab_cases
@@ -90,9 +91,19 @@ def active_widget(page, case):
     return version, form, fields
 
 
-def click_position(button):
+def click_position(button, data):
     # The address suggestions can cover the centre. Only click a visible part of this button.
     button.scroll_into_view_if_needed()
+    if data["actual_version"] == "MTS Next":
+        data["submit_obstruction"] = obstruction(button)
+        if data["submit_obstruction"]:
+            center_in_view(button)
+            data["submit_after_scroll"] = obstruction(button)
+            if data["submit_after_scroll"]:
+                data["reason"] = "Кнопка проверки адреса перекрыта после прокрутки"
+                raise AssertionError(data["reason"])
+        # Require a normal centre click, never search for a clickable edge.
+        return None
     pos = button.evaluate("""b=>{
         const r=b.getBoundingClientRect();
         for (const y of [.5,.8,.2]) for(const x of [.5,.9,.1]){

@@ -51,6 +51,8 @@ def describe(data):
             return f"Ссылка на телефон в {block} недоступна для клика"
         if row.get("consistent") is False:
             return "Видимый номер не совпал со ссылкой tel"
+    if data.get("phone_before_blur", {}).get("retained") is False:
+        return "Маска изменила номер при вводе"
     if data.get("phone_after_blur", {}).get("retained") is False:
         return "После ввода маска изменила номер"
     reason = data.get("reason", "")

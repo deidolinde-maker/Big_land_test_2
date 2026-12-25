@@ -5,6 +5,7 @@ import allure
 from playwright.sync_api import TimeoutError as PlaywrightTimeout, expect
 
 from landing_checks.runtime import Incomplete
+from landing_checks.visibility import center_in_view, obstruction
 from scenarios import beeline_next
 from ui_checks.config import REGIONAL
 from ui_checks.reference import layout_numbers, normalize
@@ -155,11 +156,53 @@ def report_numbers(data):
     for row in data["observed"]:
         label = "Коллтрекинг · подмена успешна" if row["tracking_confirmed"] else labels[row["change"]]
         ui = "номер виден, tel совпадает, ссылка доступна" if row["ui_ok"] else "ошибка проверки UI"
+        if row.get("obstruction"):
+            lines.append(f"{blocks[row['block']]} · поверх ссылки — {row['obstruction']}")
+        if row.get("cookie_dismissed"):
+            lines.append("Баннер cookies Tilda закрыт кнопкой OK, ссылка проверена повторно")
+        if row.get("click_error"):
+            ui = row["click_error"]
         lines.append(f"{blocks[row['block']]} · HTML {row['expected_html'] or '—'} → "
                      f"DOM {row['text'] or '—'} (tel {row['tel'] or '—'}) · {label} · {ui}")
     for block in data["missing_blocks"]:
         lines.append(f"{blocks[block]} · нет видимой ссылки в UI")
     allure.attach("\n".join(lines), "Номера вёрстки и коллтрекинг", allure.attachment_type.TEXT)
+
+
+def dismiss_tilda_cookie(page):
+    # Only the visible cookie notice. An unrelated dialog or CTA is not consent.
+    banner = page.locator(".t886:visible").filter(has_text=re.compile(r"используем cookies", re.I))
+    ok = banner.locator(".t886__btn:visible").filter(has_text=re.compile(r"^\s*(OK|ОК)\s*$", re.I))
+    if (banner.count() != 1 or ok.count() != 1
+            or ok.evaluate("e=>!!e.closest('a,form')")):
+        return False
+    ok.click(timeout=3000)
+    banner.wait_for(state="hidden", timeout=3500)
+    return True
+
+
+def check_click(link):
+    info = {}
+    try:
+        link.scroll_into_view_if_needed(timeout=4000)
+        covered = obstruction(link)
+        if covered:
+            info["obstruction"] = covered
+            if covered == "панель Tilda":
+                info["cookie_dismissed"] = dismiss_tilda_cookie(link.page)
+            center_in_view(link)
+        # Playwright may scroll to a different point. Verify the actual centre too.
+        link.click(trial=True, timeout=4000)
+        blocked = obstruction(link)
+        if blocked:
+            info["click_error"] = "перекрыта" if blocked != "вне окна" else blocked
+            info["remaining_obstruction"] = blocked
+    except PlaywrightTimeout:
+        blocked = obstruction(link)
+        info["remaining_obstruction"] = blocked
+        info["click_error"] = ("вне окна" if blocked == "вне окна" else
+                               "перекрыта" if blocked else "тайм-аут проверки ссылки")
+    return info
 
 
 def current(page, profile, baseline=None):
@@ -184,27 +227,13 @@ def current(page, profile, baseline=None):
         expect(cookie).to_be_hidden()
     results = []
     for link in links.all():
-        failure = None
-        try:
-            link.click(trial=True, timeout=4000)
-            clickable = True
-        except PlaywrightTimeout:
-            # Reposition the viewport as a user can. Never click a tel: link.
-            link.evaluate("a => a.scrollIntoView({block:'center',behavior:'instant'})")
-            try:
-                link.click(trial=True, timeout=2500)
-                clickable = True
-            except PlaywrightTimeout as retry:
-                clickable = False
-                failure = ("перекрыта" if "intercepts pointer events" in str(retry)
-                           else "вне окна" if "outside of the viewport" in str(retry)
-                           else "тайм-аут пробного клика")
+        evidence = check_click(link)
+        clickable = "click_error" not in evidence
         item = link.evaluate(READ)
         row = compare(item) if baseline is None else observation(item, baseline)
         row.update(visible=item["visible"], clickable=clickable,
                    ui_ok=clickable and item["visible"] and row["consistent"])
-        if failure:
-            row["click_error"] = failure
+        row.update(evidence)
         results.append(row)
     if baseline is None:
         assert any(r["block"] == "header" for r in results)

@@ -127,3 +127,24 @@ def test_footer_under_overlay(observe, permanent):
     assert footer["clickable"] is not permanent
     if permanent:
         assert result["tracking_status"] == "ui_error" and footer["click_error"] in result["reason"]
+
+
+@pytest.mark.parametrize("mode", ["dismissible", "stuck", "unrelated"])
+def test_second_footer_tilda_banner(observe, mode):
+    html = line(PHONE) + line(PHONE, "footer") + line(PHONE, "footer")
+    caption = "Мы используем cookies" if mode != "unrelated" else "Подключить тариф"
+    action = "this.parentElement.remove()" if mode != "stuck" else "void 0"
+    dom = html + f"""<style>
+        footer + footer {{position:fixed; bottom:24px}}
+        .t886 {{position:fixed; bottom:0; z-index:5; width:100%; height:100px}}
+    </style><div class="t886">{caption}
+      <div class="t886__btn" onclick="{action}">OK</div></div>"""
+    result = observe(html, dom, error=None if mode == "dismissible" else AssertionError)
+    header, first, second = result["observed"]
+    assert header["ui_ok"] and first["ui_ok"]
+    assert second["obstruction"] == "панель Tilda"
+    if mode == "dismissible":
+        assert second["cookie_dismissed"] and second["ui_ok"]
+    else:
+        assert second["remaining_obstruction"] == "панель Tilda"
+        assert not second["ui_ok"] and result["tracking_status"] == "ui_error"

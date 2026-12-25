@@ -4,7 +4,7 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from landing_checks.runtime import Incomplete
+from offline import test_beeline_ab as fixtures
 from offline.test_beeline_ab import SCRIPT, synthetic
 from validation.address_flow import Monitor, run_validation
 from validation.registry import registry_cases
@@ -81,11 +81,90 @@ def test_mask_drops_digit_before_submit(browser, persistent):
     </script>""".replace("ONCE", "false" if persistent else "true")
     data, sent = {}, []
     fake = synthetic(browser, ["WordPress"], sent, AJAX_SCRIPT + hook)
-    if persistent:
-        with pytest.raises(Incomplete, match="Маска"):
-            run_validation(fake, case, 1, data, lambda _: None)
-        assert not data["clicked"] and not sent
-    else:
+    with pytest.raises(AssertionError, match="Маска"):
         run_validation(fake, case, 1, data, lambda _: None)
-        assert data["clicked"] and len(sent) == 1 and data["phone_after_blur"]["retained"]
-    assert data["phone_entries"] == 2
+    assert not data["clicked"] and not sent and data["phone_entries"] == 1
+    assert data["phone_before_blur"]["retained"] and not data["phone_after_blur"]["retained"]
+
+
+# WordPress inserts a protected prefix. Clearing it leaves a selection over the
+# prefix, so replacing it consumes one typed character in the real mask.
+PREFIX = """<script>
+    const input = document.querySelector('input[type=tel]');
+    input.onfocus = () => {if (!input.value) input.value = '+7 (';};
+    input.onkeydown = e => {
+        if (e.key==='Backspace' && input.selectionStart===0) e.preventDefault();
+        if (/^[0-9]$/.test(e.key) && input.selectionStart===0 && input.selectionEnd===4) {
+            e.preventDefault();
+            input.setSelectionRange(4,4);
+        }
+    };
+</script>"""
+
+
+def mts_next_html():
+    return (fixtures.NEXT.replace('aria-label="Улица"', 'data-testid="mts-address-street-input"')
+            .replace('aria-label="Дом"', 'data-testid="mts-address-house-input"'))
+
+
+def floating_bar(permanent=False):
+    top = "position:fixed" if permanent else "position:absolute"
+    return """<style>
+        body {min-height:210vh}
+        button[type=submit] {TOP; top:87vh; left:40%; height:40px}
+        aside {position:fixed; bottom:0; left:0; width:100%; height:20vh; z-index:100}
+    </style><aside>Быстрое подключение</aside>""".replace("TOP", top)
+
+
+def skipped_mts():
+    # Profiles assigned to the 20 cases in Jenkins build 2, independent of today's A/B draw.
+    yield from ((c, "WordPress") for c in registry_cases("mts"))
+    for c in registry_cases("mts_gpon_ab"):
+        path = urlsplit(c.url).path.strip("/")
+        if (path in ("", "samara") and c.field == "street"
+                or path == "sankt-peterburg" and c.field == "house"):
+            yield c, "WordPress"
+        elif path in ("moskva", "sankt-peterburg") and c.field == "street":
+            yield c, "MTS Next"
+
+
+@pytest.mark.parametrize("case,version", [
+    pytest.param(c, v, id=c.id) for c, v in skipped_mts()
+])
+def test_mts_mask_and_floating_bar(browser, monkeypatch, case, version):
+    sent, data = [], {}
+    if version == "WordPress":
+        fake = synthetic(browser, ["WordPress"], sent, AJAX_SCRIPT + PREFIX)
+    else:
+        monkeypatch.setattr(fixtures, "NEXT", mts_next_html())
+        fake = synthetic(browser, ["Next"], sent, SCRIPT + floating_bar())
+    run_validation(fake, case, 1, data, lambda _: None)
+    assert data["actual_version"] == version and data["phone_entries"] == 1
+    assert data["clicked"] and data["visible_error"]
+    if version == "WordPress":
+        assert data["phone_after_blur"]["digits"] == (10 if case.field == "phone" else 11)
+        assert len(sent) == 1 and data["form_result"] == "invalid"
+    else:
+        assert data["submit_obstruction"] == "плавающая панель"
+        assert data["submit_after_scroll"] is None
+        assert not sent and data["form_result"] == "no_submit"
+
+
+def test_mts_permanent_obstruction_fails_without_click(browser, monkeypatch):
+    case = next(c for c, v in skipped_mts() if v == "MTS Next")
+    monkeypatch.setattr(fixtures, "NEXT", mts_next_html())
+    sent, data = [], {}
+    fake = synthetic(browser, ["Next"], sent, SCRIPT + floating_bar(permanent=True))
+    with pytest.raises(AssertionError, match="перекрыта"):
+        run_validation(fake, case, 1, data, lambda _: None)
+    assert data["submit_after_scroll"] and not data["clicked"] and not sent
+
+
+def test_mts_phone_reset_by_address_is_not_retyped(browser):
+    case = next(c for c in registry_cases("mts") if c.field == "house")
+    hook = """<script>h.addEventListener('blur', () => input.value='', {once:true})</script>"""
+    data, sent = {}, []
+    fake = synthetic(browser, ["WordPress"], sent, AJAX_SCRIPT + PREFIX + hook)
+    with pytest.raises(AssertionError, match="Номер изменился"):
+        run_validation(fake, case, 1, data, lambda _: None)
+    assert data["phone_entries"] == 1 and not data["clicked"] and not sent

@@ -21,38 +21,53 @@ def options(form, key):
                         'ul[aria-label*="Подсказки"] li button, [role=option]').filter(visible=True)
 
 
-def type_value(field, value, delay=55):
+def type_value(field, value):
     expect(field).to_be_editable()
     field.click()
     if field.input_value():
         field.press("Control+a")
         field.press("Backspace")
-    field.press_sequentially(value, delay=delay)
+    field.press_sequentially(value, delay=55)
 
 
 def enter_phone(field, case, number, data, observer):
     if case.scope not in ("mts", "mts_gpon_ab"):
         fill_phone(field, case, number, data)
         return
-    # The first keystrokes can be lost while the MTS mask initializes.
-    # Only correct the input, before any submit. Never shorten an address-case number.
-    while data.get("phone_entries", 0) < 2:
-        observer.verify()
-        data["phone_entries"] = data.get("phone_entries", 0) + 1
-        type_value(field, number, delay=95 if data["phone_entries"] == 1 else 150)
-        before = re.sub(r"\D", "", field.input_value())
-        field.press("Tab")
-        field.page.wait_for_timeout(250)
-        value = field.input_value()
-        digits = re.sub(r"\D", "", value)
-        allowed = (number, "7" + number)
-        data["phone_after_blur"] = dict(digits=len(digits), retained=digits in allowed,
-                                        masked=re.sub(r"\d", "*", value)[:32])
-        if case.field == "phone":
-            data["partial_entered"] = before in allowed
-        if before in allowed and digits in allowed:
-            return
-    raise Incomplete("Маска изменила тестовый номер после ввода")
+    observer.verify()
+    expect(field).to_be_editable()
+    field.click()
+    # WordPress inserts "+7 (" on focus. Select-all/backspace leaves that
+    # prefix selected and the mask consumes the first digit when replacing it.
+    if re.sub(r"\D", "", field.input_value()) not in ("", "7"):
+        raise Incomplete("До ввода в поле уже есть номер")
+    data["phone_entries"] = 1
+    field.press_sequentially(number, delay=95)
+    before = re.sub(r"\D", "", field.input_value())
+    field.press("Tab")
+    field.page.wait_for_timeout(250)
+    value = field.input_value()
+    digits = re.sub(r"\D", "", value)
+    allowed = (number, "7" + number)
+    data["phone_before_blur"] = dict(digits=len(before), retained=before in allowed)
+    data["phone_after_blur"] = dict(digits=len(digits), retained=digits in allowed,
+                                    masked=re.sub(r"\d", "*", value)[:32])
+    if case.field == "phone":
+        data["partial_entered"] = before in allowed
+    if before not in allowed or digits not in allowed:
+        data["reason"] = ("Маска изменила номер при вводе" if before not in allowed
+                          else "Маска изменила номер после выхода из поля")
+        raise AssertionError(data["reason"])
+
+
+def verify_phone(field, number, data):
+    digits = re.sub(r"\D", "", field.input_value())
+    if digits not in (number, "7" + number):
+        if data.get("phone_entries"):
+            data["phone_final_digits"] = len(digits)
+            data["reason"] = "Номер изменился после заполнения формы"
+            raise AssertionError(data["reason"])
+        raise Incomplete("Маска изменила тестовый номер")
 
 
 def choose(form, fields, key, version, case):
@@ -153,13 +168,7 @@ def exercise(page, case, observer, data, capture, form, fields):
     else:
         enter_absent(form, fields, key, data)
     page.wait_for_timeout(450)
-    if (data.get("phone_entries") == 1
-            and re.sub(r"\D", "", fields["phone"].input_value()) not in (number, "7"+number)):
-        verify_active()
-        enter_phone(fields["phone"], case, number, data, observer)
-        page.wait_for_timeout(450)
-    if re.sub(r"\D", "", fields["phone"].input_value()) not in (number, "7"+number):
-        raise Incomplete("Маска изменила тестовый номер")
+    verify_phone(fields["phone"], number, data)
     if key != "street" and not fields["street"].input_value().strip():
         raise Incomplete("Не сохранилась улица")
     if key == "phone" and not fields["house"].input_value().strip():
@@ -175,9 +184,11 @@ def exercise(page, case, observer, data, capture, form, fields):
     data.update(stage="validation", disabled_before=button.is_disabled(), clicked=False)
     try:
         if not data["disabled_before"]:
-            position = click_position(button)
+            position = click_position(button, data)
             button.click(trial=True, position=position, timeout=4500)
             verify_active()
+            verify_phone(fields["phone"], number, data)
+            observer.verify()
             data["clicked"] = True
             button.click(position=position, timeout=4500)
         wait_for_result(button, observer, data)
