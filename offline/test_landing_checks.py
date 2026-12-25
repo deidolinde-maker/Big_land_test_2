@@ -276,16 +276,22 @@ def test_changed_region_reads_new_dom(browser, city):
         context.close()
 
 
-def test_coverage_and_recovery(tmp_path):
+def test_coverage_and_recovery(tmp_path, monkeypatch):
     xml = tmp_path / "result.xml"
     xml.write_text('<testsuite><testcase name="test_one[x-chromium]"/></testsuite>')
     assert coverage(xml, ["x"])
     assert not coverage(xml, ["x", "y"])
     xml.write_text('<testsuite><testcase name="test_one[x-chromium]"><skipped/></testcase></testsuite>')
     assert not coverage(xml, ["x"])
+    # Recovery requires a real, complete result for the expected case.
+    monkeypatch.setattr("landing_checks.run.plan", lambda *_: [("local", "", [SimpleNamespace(id="x")])])
+    folder = tmp_path / "local" / "allure"
+    folder.mkdir(parents=True)
+    (folder / "x-result.json").write_text(json.dumps({
+        "status": "passed", "parameters": [{"name": "case_id", "value": "'x'"}]}))
     for suite, group in (("validation", "registry"), ("ui_checks", "phones")):
         env = dict(JOB_NAME="local", BUILD_URL="local", BUILD_NUMBER="1", CHECK_SUITE=suite,
-                   CHECK_GROUP=group, CHECK_RESULT="SUCCESS", LAST_FAILED="true")
+                   CHECK_GROUP=group, CHECK_RESULT="SUCCESS", LAST_FAILED="true", REPORT_ROOT=str(tmp_path))
         assert "Восстановлено" in message(env)
         assert "Восстановлено" not in message(dict(env, CHECK_RESULT="FAILURE"))
         assert "Восстановлено" not in message(dict(env, LAST_FAILED="false"))

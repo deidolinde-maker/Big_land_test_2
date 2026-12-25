@@ -1,8 +1,8 @@
-"""One observed interaction per negative case. No request routing or retries after input."""
+"""One observed interaction per negative case. Never intercept or repeat a submission."""
 import re
 from urllib.parse import parse_qs, urlsplit
 
-from playwright.sync_api import Error, expect
+from playwright.sync_api import Error, TimeoutError as PlaywrightTimeout, expect
 
 from landing_checks.runtime import Incomplete
 from scenarios import beeline_next
@@ -21,20 +21,48 @@ def options(form, key):
                         'ul[aria-label*="Подсказки"] li button, [role=option]').filter(visible=True)
 
 
-def type_value(field, value):
+def type_value(field, value, delay=55):
     expect(field).to_be_editable()
     field.click()
     if field.input_value():
         field.press("Control+a")
         field.press("Backspace")
-    field.press_sequentially(value, delay=55)
+    field.press_sequentially(value, delay=delay)
+
+
+def enter_phone(field, case, number, data, observer):
+    if case.scope not in ("mts", "mts_gpon_ab"):
+        fill_phone(field, case, number, data)
+        return
+    # The first keystrokes can be lost while the MTS mask initializes.
+    # Only correct the input, before any submit. Never shorten an address-case number.
+    while data.get("phone_entries", 0) < 2:
+        observer.verify()
+        data["phone_entries"] = data.get("phone_entries", 0) + 1
+        type_value(field, number, delay=95 if data["phone_entries"] == 1 else 150)
+        before = re.sub(r"\D", "", field.input_value())
+        field.press("Tab")
+        field.page.wait_for_timeout(250)
+        value = field.input_value()
+        digits = re.sub(r"\D", "", value)
+        allowed = (number, "7" + number)
+        data["phone_after_blur"] = dict(digits=len(digits), retained=digits in allowed,
+                                        masked=re.sub(r"\d", "*", value)[:32])
+        if case.field == "phone":
+            data["partial_entered"] = before in allowed
+        if before in allowed and digits in allowed:
+            return
+    raise Incomplete("Маска изменила тестовый номер после ввода")
 
 
 def choose(form, fields, key, version, case):
     field = fields[key]
     type_value(field, street_query(form.page, case) if key == "street" else "1")
     option = options(form, key).first
-    expect(option).to_be_visible(timeout=7000)
+    try:
+        expect(option).to_be_visible(timeout=14000)
+    except AssertionError:
+        raise Incomplete("Не появилась подсказка " + ("улицы" if key == "street" else "дома")) from None
     option.click()
     expect(field).to_have_value(re.compile(r"\S"))
     if version == "WordPress":
@@ -59,8 +87,11 @@ def lookup_matches(response, key):
 
 
 def enter_absent(form, fields, key, data):
-    with form.page.expect_response(lambda r: lookup_matches(r, key), timeout=10000) as pending:
-        type_value(fields[key], MISSING[key])
+    try:
+        with form.page.expect_response(lambda r: lookup_matches(r, key), timeout=18000) as pending:
+            type_value(fields[key], MISSING[key])
+    except PlaywrightTimeout:
+        raise Incomplete("Тайм-аут поиска " + ("улицы" if key == "street" else "дома")) from None
     response = pending.value
     data["lookup_status"] = response.status
     payload = response.json() if response.ok else None
@@ -113,15 +144,20 @@ def exercise(page, case, observer, data, capture, form, fields):
     data["stage"] = "input"
     number = test_number(case)
     if key != "phone":
-        fill_phone(fields["phone"], case, number, data)
+        enter_phone(fields["phone"], case, number, data, observer)
     if key != "street":
         choose(form, fields, "street", version, case)
     if key == "phone":
         choose(form, fields, "house", version, case)
-        fill_phone(fields["phone"], case, number, data)
+        enter_phone(fields["phone"], case, number, data, observer)
     else:
         enter_absent(form, fields, key, data)
     page.wait_for_timeout(450)
+    if (data.get("phone_entries") == 1
+            and re.sub(r"\D", "", fields["phone"].input_value()) not in (number, "7"+number)):
+        verify_active()
+        enter_phone(fields["phone"], case, number, data, observer)
+        page.wait_for_timeout(450)
     if re.sub(r"\D", "", fields["phone"].input_value()) not in (number, "7"+number):
         raise Incomplete("Маска изменила тестовый номер")
     if key != "street" and not fields["street"].input_value().strip():
@@ -130,7 +166,10 @@ def exercise(page, case, observer, data, capture, form, fields):
         raise Incomplete("Не сохранился дом")
     verify_active()
     if version == "WordPress":
+        data["cf7_schema_count"] = len(observer.cf7_schemas)
         observer.prepare(fields, case)
+        data["cf7_transport"] = sorted(route for route, key in observer.schema_routes
+                                       if key == observer.endpoint)
     observer.verify()
     button = fields["submit"]
     data.update(stage="validation", disabled_before=button.is_disabled(), clicked=False)
@@ -189,8 +228,16 @@ def run_validation(browser, case, attempts, data, capture, context_args=None):
                 raise Incomplete("Страница недоступна")
             resolved_url(page, case)
             if case.profile == "auto":
+                if case.scope in ("mts", "mts_gpon_ab"):
+                    # Next can render editable fields before the region prompt and mask hydrate.
+                    try:
+                        page.wait_for_load_state("load", timeout=6000)
+                    except PlaywrightTimeout:
+                        data["load_pending"] = True
                 dismiss_overlays(page)
                 version, form, fields = active_widget(page, case)
+                if case.scope in ("mts", "mts_gpon_ab"):
+                    dismiss_overlays(page)
                 data["versions"].append(version)
             else:
                 try:

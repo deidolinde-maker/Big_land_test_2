@@ -1,6 +1,6 @@
 """Passive browser observation for registered negative cases."""
 import re
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from landing_checks.guard import CF7_FEEDBACK, CF7_SCHEMA, CREATE
 from landing_checks.runtime import Incomplete
@@ -19,6 +19,26 @@ def test_number(case):
     return PHONE_TEST_VALUE[:-1] if case.action == "partial" else PHONE_TEST_VALUE
 
 
+def cf7_route(url):
+    """Identify the operation and form, never treating arbitrary AJAX as feedback."""
+    path = url.path.rstrip("/")
+    if CF7_SCHEMA.fullmatch(url.path):
+        return "rest", "schema", path.split("/")[-3]
+    if CF7_FEEDBACK.fullmatch(url.path):
+        return "rest", "feedback", path.split("/")[-2]
+    if url.path != "/wp-admin/admin-ajax.php":
+        return None
+    query = parse_qs(url.query, keep_blank_values=True)
+    if query.get("action") != ["cf7_proxy_submit_transport"]:
+        return None
+    key = query.get("cf7_form_id", [])
+    operation = query.get("cf7_operation", [])
+    if (len(key) != 1 or not re.fullmatch("[0-9]+", key[0])
+            or operation not in (["schema"], ["feedback"])):
+        return None
+    return "ajax", operation[0], key[0]
+
+
 class Observation:
     """Listeners only. No routing, interception, service worker or WebSocket overrides."""
     blocked_writes = blocked_collect = 0
@@ -28,6 +48,7 @@ class Observation:
     def __init__(self, context, url):
         self.origin = urlsplit(url)[:2]
         self.cf7_schemas = set()
+        self.schema_routes = set()
         self.events = []
         self.attempt_details = []
         context.on("response", self.response)
@@ -35,19 +56,26 @@ class Observation:
 
     def response(self, response):
         u = urlsplit(response.url)
-        if u[:2] == self.origin and response.ok and CF7_SCHEMA.fullmatch(u.path):
-            self.cf7_schemas.add(u.path.rstrip("/").split("/")[-3])
+        route = cf7_route(u)
+        if (u[:2] == self.origin and response.ok and response.request.method == "GET"
+                and route and route[1] == "schema"):
+            self.cf7_schemas.add(route[2])
+            self.schema_routes.add((route[0], route[2]))
 
     def request(self, request):
         u = urlsplit(request.url)
         same = u[:2] == self.origin
-        if not self.interacting or (CF7_SCHEMA.fullmatch(u.path) and request.method == "GET"):
+        if not self.interacting:
             return
-        if not (CREATE.search(u.path) or (request.is_navigation_request()
+        route = cf7_route(u)
+        if route and route[1] == "schema" and request.method == "GET":
+            return
+        if not (route or CREATE.search(u.path) or (request.is_navigation_request()
                                          and request.method == "POST")):
             return
-        expected = (same and request.method == "POST" and CF7_FEEDBACK.fullmatch(u.path)
-                    and u.path.rstrip("/") == self.endpoint)
+        expected = (same and request.method == "POST" and route is not None
+                    and route[1] == "feedback" and route[2] == self.endpoint
+                    and (route[0], route[2]) in self.schema_routes)
         self.events.append(dict(method=request.method, transport=request.resource_type))
         self.attempt_details.append(dict(kind="cf7_feedback" if expected else "other_submission",
                                          same_origin=same, blocked=False))
@@ -67,7 +95,7 @@ class Observation:
         key = fields["submit"].evaluate("el => el.form.elements._wpcf7.value")
         if key not in self.cf7_schemas:
             raise Incomplete("Не подтверждена активная форма")
-        self.endpoint = f"/wp-json/contact-form-7/v1/contact-forms/{key}/feedback"
+        self.endpoint = key
 
 
 def wait_for_result(submit, observer, data):

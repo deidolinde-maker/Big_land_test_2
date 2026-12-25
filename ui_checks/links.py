@@ -184,15 +184,27 @@ def current(page, profile, baseline=None):
         expect(cookie).to_be_hidden()
     results = []
     for link in links.all():
+        failure = None
         try:
             link.click(trial=True, timeout=4000)
             clickable = True
         except PlaywrightTimeout:
-            clickable = False
+            # Reposition the viewport as a user can. Never click a tel: link.
+            link.evaluate("a => a.scrollIntoView({block:'center',behavior:'instant'})")
+            try:
+                link.click(trial=True, timeout=2500)
+                clickable = True
+            except PlaywrightTimeout as retry:
+                clickable = False
+                failure = ("перекрыта" if "intercepts pointer events" in str(retry)
+                           else "вне окна" if "outside of the viewport" in str(retry)
+                           else "тайм-аут пробного клика")
         item = link.evaluate(READ)
         row = compare(item) if baseline is None else observation(item, baseline)
         row.update(visible=item["visible"], clickable=clickable,
                    ui_ok=clickable and item["visible"] and row["consistent"])
+        if failure:
+            row["click_error"] = failure
         results.append(row)
     if baseline is None:
         assert any(r["block"] == "header" for r in results)
@@ -282,6 +294,10 @@ def check_links(page, response, case, guard, data, directory):
     data["tracking_status"] = tracking_outcome(data)
     data["tracking_pool"] = "Не оценивается без правил привязки"
     report_numbers(data)
+    if any(not x["ui_ok"] for x in data["observed"]):
+        data["reason"] = ", ".join(
+            f"{row['block']} #{index} — {row.get('click_error', 'проверка номера или видимости')}"
+            for index, row in enumerate(data["observed"], 1) if not row["ui_ok"])
     assert not data["missing_blocks"] and all(x["ui_ok"] for x in data["observed"])
     data["stage"] = "layout"
     assert not mismatch

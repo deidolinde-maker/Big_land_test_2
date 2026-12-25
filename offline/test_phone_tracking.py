@@ -108,3 +108,22 @@ def test_same_suffix_is_compared_before_masking():
     row = links.observation({"text": other, "href": "tel:" + other, "block": "header"},
                             {"header": PHONE})
     assert row["change"] == "changed" and row["tracking_number"] == row["expected_html"]
+
+
+@pytest.mark.parametrize("permanent", [True, False])
+def test_footer_under_overlay(observe, permanent):
+    html = line(PHONE) + line(PHONE, "footer")
+    # The footer starts behind a fixed bar. A full-screen overlay cannot be scrolled away.
+    height = "100vh" if permanent else "20vh"
+    dom = html + f"""<style>
+        body {{margin:0; min-height:200vh}}
+        header {{position:relative; z-index:2}}
+        footer {{position:absolute; top:90vh}}
+        aside {{position:fixed; z-index:1; bottom:0; left:0; width:100%; height:{height}}}
+    </style><aside></aside>"""
+    result = observe(html, dom, error=AssertionError if permanent else None)
+    header, footer = result["observed"]
+    assert header["ui_ok"] and footer["consistent"]
+    assert footer["clickable"] is not permanent
+    if permanent:
+        assert result["tracking_status"] == "ui_error" and footer["click_error"] in result["reason"]

@@ -18,6 +18,7 @@ def test_registry(browser, browser_context_args, pytestconfig, case_id):
         pytest.skip("Требуется явный запуск группы registry")
     case = next(c for c in registry_cases(scope) if c.id == case_id)
     data = dict(build=os.getenv("BUILD_NUMBER", "local"), environment="prod")
+    failure = None
     try:
         run_validation(browser, case, attempts, data,
                        lambda image: allure.attach(image, "Форма", allure.attachment_type.PNG),
@@ -29,7 +30,10 @@ def test_registry(browser, browser_context_args, pytestconfig, case_id):
     except Exception as exc:
         data.update(actual="behavior" if isinstance(exc, AssertionError) else "incomplete")
         data.setdefault("reason", type(exc).__name__)
-        pytest.fail(f"{case.id} / {data.get('stage')} / {data['reason']}", pytrace=False)
+        failure = f"{case.id} / {data.get('stage')} / {data['reason']}"
     finally:
         allure.dynamic.parameter("version", data.get("actual_version", "unknown"))
         allure.attach(json.dumps(data, ensure_ascii=False, indent=2), "result", allure.attachment_type.JSON)
+    # Avoid attaching Playwright's original exception, which may contain a raw DOM snapshot.
+    if failure:
+        pytest.fail(failure, pytrace=False)

@@ -230,11 +230,19 @@ def notification_scope() -> str:
     )
 
 
-def append_report_links(lines: list[str]) -> None:
-    if RUN_URL:
-        lines.extend(["", "🔗 Jenkins:", RUN_URL])
-    if ALLURE_URL:
-        lines.extend(["", "📊 Allure:", ALLURE_URL])
+def append_report_links(lines: list[str], *, run_url=None, allure_url=None) -> None:
+    run_url = RUN_URL if run_url is None else run_url
+    allure_url = ALLURE_URL if allure_url is None else allure_url
+    if run_url:
+        lines.extend(["", "🔗 Jenkins:", run_url])
+    if allure_url:
+        lines.extend(["", "📊 Allure:", allure_url])
+
+
+def summary_header(subject: str, scope: str, has_errors: bool) -> list[str]:
+    icon, outcome = ("🚨", " с ошибками") if has_errors else ("✅", "")
+    return [f"{icon} Глобальный автотест {subject} завершён{outcome} ({now_msk_text()})",
+            "", f"🏷️ Скоуп: {scope}"]
 
 
 def detect_step(message: str, name: str) -> str:
@@ -611,11 +619,7 @@ def build_summary(
     summary_enabled = ALERT_SUMMARY_ENABLED if NOTIFY_MODE != "daily" else ALERT_DAILY_SUMMARY_ENABLED
     if summary_enabled:
         has_any_category_output = True
-        if failed_total == 0:
-            lines.extend([f"✅ Глобальный автотест форм заявок завершён ({now_msk_text()})", ""])
-        else:
-            lines.extend([f"🚨 Глобальный автотест форм заявок завершён с ошибками ({now_msk_text()})", ""])
-        lines.append(f"🏷️ Скоуп: {notification_scope()}")
+        lines.extend(summary_header("форм заявок", notification_scope(), failed_total > 0))
         if SITE_HINT:
             lines.append(f"Сайт (input): {SITE_HINT}")
             lines.append("")
