@@ -16,6 +16,12 @@ def runBrand(String fixedScope) {
   timestamps {
       def testFailure = null
       def testFile = "scenarios/${fixedScope}.py"
+      def trackThemes = fixedScope in ['mts_gpon_ab', 'mts_home_online_ab', 'beeline']
+      def themeEnv = trackThemes ? [
+        'TEST_ENV=prod',
+        'THEME_DIR=/var/lib/jenkins/shared/big_land_test_2/theme-coverage',
+        "THEME_RETRIES=${params.THEME_RETRIES ?: '1'}"
+      ] : []
 
       withCredentials([
         string(credentialsId: 'browser_proxy_creds', variable: 'BROWSER_PROXY'),
@@ -23,7 +29,7 @@ def runBrand(String fixedScope) {
         string(credentialsId: 'telegram_proxy_auth_secret', variable: 'TELEGRAM_PROXY_AUTH_SECRET'),
         string(credentialsId: telegramCredId, variable: 'TELEGRAM_PROXY_CREDS'),
       ]) {
-        withEnv([
+        withEnv(themeEnv + [
           "RUN_MODE=brand-oriented",
           "BRAND_SCOPE=${fixedScope}",
           "PROVIDER_SCOPE=${fixedScope}",
@@ -76,6 +82,17 @@ def runBrand(String fixedScope) {
             currentBuild.result = 'FAILURE'
           } finally {
             stage('Allure and notifications') {
+              if (trackThemes) {
+                catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+                  sh '''
+                    set -e
+                    mkdir -p artifacts/theme-coverage
+                    rm -f artifacts/theme-coverage/daily.json artifacts/theme-coverage/daily.txt
+                    "${VENV_DIR}/bin/python" -m scenarios.theme_coverage
+                  '''
+                  archiveArtifacts artifacts: 'artifacts/theme-coverage/daily.*', allowEmptyArchive: false
+                }
+              }
               sh '''
                 set +e
                 mkdir -p allure-results

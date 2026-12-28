@@ -179,21 +179,16 @@ def browser_type_launch_args(browser_type_launch_args):
 
 
 @pytest.fixture(scope="session")
-def brand_context(browser, browser_context_args):
-    """One browser context for a brand job; reused by every URL in the job."""
-    context = browser.new_context(**browser_context_args)
+def brand_context(browser, browser_context_args, pytestconfig):
+    from scenarios.theme_session import choose_context
+
+    scope = pytestconfig.getoption("--brand-scope")
+    context = choose_context(browser, browser_context_args, scope, _listen_version)
     yield context
     context.close()
 
 
-@pytest.fixture
-def page(request):
-    """Use one context per URL by default, or one context per brand job."""
-    run_mode = str(request.config.getoption("--run-mode", default="brand-oriented") or "brand-oriented").strip().lower()
-    brand_scope = str(request.config.getoption("--brand-scope", default="") or "").strip().lower()
-    use_domain_session = run_mode == "brand-oriented" and is_ab_scope(brand_scope)
-    context = request.getfixturevalue("brand_context" if use_domain_session else "context")
-    current_page = context.new_page()
+def _listen_version(current_page):
 
     def capture_mts_site_version(message):
         """Capture MTS site_version emitted by Yandex debug console payloads."""
@@ -255,6 +250,19 @@ def page(request):
                 print(f"  [VERSION] Console site_version: {version}")
 
     current_page.on("console", capture_mts_site_version)
+
+
+@pytest.fixture
+def page(request):
+    """Shared A/B session on MTS. Only the exact pilot root uses preselection on Beeline."""
+    from scenarios.theme_coverage import BEELINE, ROOTS
+
+    scope = request.config.getoption("--brand-scope", default=None)
+    scenario = getattr(getattr(request.node, "callspec", None), "params", {}).get("scenario_cfg", {})
+    shared = is_ab_scope(scope) or (scope == BEELINE and scenario.get("base_url") == ROOTS[BEELINE])
+    context = request.getfixturevalue("brand_context" if shared else "context")
+    current_page = context.new_page()
+    _listen_version(current_page)
     yield current_page
     current_page.close()
 

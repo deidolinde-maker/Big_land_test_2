@@ -630,6 +630,11 @@ def refresh_mts_home_online_version(page: Page, url: str) -> None:
     if not _is_mts_home_online_url(url):
         return
 
+    # Analytics may arrive just after DOMContentLoaded on the first address form.
+    for _ in range(6):
+        if getattr(page, "_mts_console_site_version", None):
+            break
+        page.wait_for_timeout(150)
     version = getattr(page, "_mts_console_site_version", None)
     if version == MTS_ONLINE_NEW_SITE_VERSION:
         page._mts_site_version = version

@@ -2387,6 +2387,9 @@ def submit_with_confirmation(
     Пытается отправить форму и дождаться подтверждения.
     Делает повторную попытку submit при редких флаках no_confirmation.
     """
+    # This endpoint can create the order even if the success page never appears.
+    if _is_beeline_internet_ab_url(page.url) and beeline_next.active(page):
+        attempts = 1
     last_submit = find_submit(container, form_type)
     if last_submit is None:
         return False
@@ -2450,7 +2453,9 @@ def submit_with_confirmation(
             elif cf7_status:
                 print(f"  [SUBMIT] CF7 feedback status='{cf7_status}'")
 
-            if is_firefox_browser(page):
+            if is_firefox_browser(page) and not (
+                _is_beeline_internet_ab_url(page.url) and beeline_next.active(page)
+            ):
                 page.wait_for_timeout(900)
                 network_probe = _snapshot_submit_network(page)
                 new_probe_requests = sorted(network_probe - network_before)
@@ -4117,7 +4122,9 @@ def run_site_scenario(page: Page, cfg: dict):
     base_url = cfg["base_url"]
     if _is_beeline_internet_ab_url(base_url):
         brand_run = cfg.get("_brand_scope") == SCOPE and cfg.get("_run_mode") != "form-oriented"
-        detect_beeline_internet_version(page, base_url, brand_run=brand_run)
+        if brand_run:
+            return results.run_brand_forms(sys.modules[__name__], page, cfg, detect=detect_beeline_internet_version)
+        detect_beeline_internet_version(page, base_url, brand_run=False)
 
     if str(cfg.get("_run_mode") or "legacy").strip().lower() == "form-oriented":
         run_form_oriented_scenario(page, cfg)

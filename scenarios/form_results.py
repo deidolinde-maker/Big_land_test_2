@@ -10,6 +10,9 @@ from urllib.parse import urlsplit
 
 import allure
 import pytest
+from playwright.sync_api import Error
+
+from scenarios import theme_coverage as coverage, theme_session
 
 
 _current = ContextVar("brand_form_results", default=None)
@@ -28,6 +31,68 @@ def _version(page):
             or ("legacy" if getattr(page, "_mts_gpon_version_locked", False) else "unknown"))
 
 
+class OrderResponse:
+    """Link a single same-origin order response to this submit only. Never export the ID."""
+
+    def __init__(self, page):
+        self.page = page
+        self.requests = []
+        self.sent = set()
+        self.finished = set()
+        self.armed = False
+        page.on("request", self._request)
+        page.on("requestfinished", self._finished)
+
+    def _request(self, request):
+        if self.armed and request.method == "POST":
+            url = urlsplit(request.url)
+            if (url.scheme, url.netloc, url.path) == ("https", "beeline-internet.online", "/api/orders"):
+                self.requests.append(request)
+                self.sent.add(self.key)
+
+    def _finished(self, request):
+        if self.armed and request in self.requests:
+            self.finished.add(request)
+
+    def start(self, key):
+        self.key = key
+        self.requests.clear()
+        self.finished.clear()
+        self.armed = True
+
+    def finish(self):
+        # UI and Playwright lifecycle events can arrive in either order.
+        # Do not wait indefinitely for a lost request or parse a partial body.
+        try:
+            for _ in range(5):
+                if len(self.requests) != 1 or self.finished:
+                    break
+                self.page.wait_for_timeout(50)
+        except Error:
+            pass
+        self.armed = False
+        data = {"posts": len(self.requests), "linked": False}
+        if len(self.requests) == 1 and self.requests[0] in self.finished:
+            try:
+                response = self.requests[0].response()
+                if response:
+                    data["http"] = response.status
+                    if response.ok:
+                        body = response.json()
+                        data["linked"] = (
+                            isinstance(body, dict) and body.get("success") is not False
+                            and bool(re.fullmatch(r"[1-9]\d{0,19}", str(body.get("order_id", ""))))
+                        )
+            except (Error, ValueError):
+                # A redirect can discard the body. Keep the UI result and leave CL-013 open.
+                pass
+        return data
+
+    def close(self):
+        self.page.remove_listener("request", self._request)
+        self.page.remove_listener("requestfinished", self._finished)
+
+
 class FormResults:
     def __init__(self, driver, page, cfg):
         self.page = page
@@ -40,6 +105,13 @@ class FormResults:
             "environment": os.getenv("TEST_ENV", "unspecified"),
             "service_mode": driver.normalize_service_mode(cfg.get("_service_mode", driver.SERVICE_MODE_ALL)),
         }
+        self.scope = driver.SCOPE
+        self.tracked = coverage.target(self.scope, self.info["url"]) and cfg.get("_brand_scope") == self.scope
+        self.order = None
+        if self.tracked:
+            self.info.update(scope=self.scope, job=os.getenv("JOB_NAME", self.scope),
+                             started_at=coverage.now().isoformat(), session=page.context._theme_session,
+                             probes=page.context._theme_probes)
         self.events = []
         self.attempts = Counter()
         self.pending = {}
@@ -63,6 +135,18 @@ class FormResults:
                                 required=self.form not in self.optional,
                                 attempt=attempt, version=_version(self.page), stage=stage,
                                 status=status, reason=clean_detail(reason)))
+        if self.tracked:
+            event = self.events[-1]
+            version, source = theme_session.bind(self.page, self.scope)
+            if self.scope == coverage.HOME:
+                mode = "data-address-form" if getattr(self.page, "_use_mts_online_locators", False) else "css"
+            elif self.scope == coverage.GPON:
+                mode = "data-testid" if getattr(self.page, "_use_mts_next_locators", False) else "css"
+            else:
+                mode = "aria" if getattr(self.page, "_beeline_next", False) else "css"
+            event.update(at=coverage.now().isoformat(), version=version, version_source=source, locator_mode=mode)
+            if self.order and self.order.armed and status in {"confirmed", "failed"}:
+                event["order_response"] = self.order.finish()
         if status in {"confirmed", "prepared"}:
             self.completed.add(self.form)
             if status == "confirmed":
@@ -103,8 +187,19 @@ class FormResults:
 
     def attach(self, status):
         data = dict(self.info, status=status, errors=self.summary(), attempts=self.events)
+        if self.tracked:
+            if self.order:
+                self.order.close()
+            version, source = theme_session.bind(self.page, self.scope)
+            if source == "conflict":
+                for event in self.events:
+                    event.update(version="unknown", version_source="conflict")
+            data.update(version=version, version_source=source,
+                        applicable=[dict(form=f, service=s) for f, s in coverage.applicable(self.scope, version)])
         allure.attach(json.dumps(data, ensure_ascii=False, indent=2), name="form-results",
                       attachment_type=allure.attachment_type.JSON)
+        if self.tracked:
+            coverage.persist(data)
 
 
 # Hooks are no-ops outside the brand URL runner. Each run owns its own history.
@@ -124,6 +219,11 @@ def stage(name):
     run = _current.get()
     if run is not None:
         run.stage = name
+        if name == "confirmation" and run.order:
+            key = (run.form, run.service)
+            if key in run.order.sent:
+                raise AssertionError("Beeline Next: POST уже зафиксирован для этой формы")
+            run.order.start(key)
 
 
 def event(status, step, reason=""):
@@ -242,11 +342,15 @@ def _execute(driver, run, cfg, effective_forms):
         pytest.skip("Нет применимых проверок форм для текущей версии URL")
 
 
-def run_brand_forms(driver, page, cfg, effective_forms=None):
+def run_brand_forms(driver, page, cfg, effective_forms=None, detect=None):
     run = FormResults(driver, page, cfg)
     token = _current.set(run)
     status = "failed"
     try:
+        if detect:
+            detect(page, cfg["base_url"], brand_run=True)
+        if run.tracked and run.scope == coverage.BEELINE and getattr(page, "_beeline_next", False):
+            run.order = OrderResponse(page)
         _execute(driver, run, cfg, effective_forms)
         status = "passed" if run.submit else "prepared"
     except pytest.skip.Exception as exc:
@@ -256,7 +360,7 @@ def run_brand_forms(driver, page, cfg, effective_forms=None):
             status = "failed"
             raise AssertionError(run.summary()) from exc
         raise
-    except Exception as exc:
+    except (Exception, pytest.fail.Exception) as exc:
         if not run.pending:
             run.record("failed", run.stage, type(exc).__name__)
         raise

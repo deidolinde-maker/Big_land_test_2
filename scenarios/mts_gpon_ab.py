@@ -145,32 +145,17 @@ def refresh_mts_home_gpon_version(page: Page, url: str) -> None:
         mode = "new data-testid" if _use_mts_next_locators(page) else "legacy CSS"
         print(f"  [VERSION] MTS GPON: {mode} (locked for session)")
         return
+    from scenarios.theme_session import gpon_signal
+
     try:
-        marker_present = bool(page.evaluate(
-            "key => window.localStorage.getItem(key) !== null",
-            MTS_YANDEX_EVENTS_STORAGE_KEY,
-        ))
-
-        # On the first load the marker can be written slightly later than
-        # domcontentloaded.  Detect the new DOM without reloading the page;
-        # this preserves the same browser session and avoids AB re-assignment.
-        new_dom_present = False
-        if not marker_present:
-            new_dom_present = page.locator(
-                "[data-testid='mts-address-street-input'], "
-                "[data-testid='mts-tariffs-address-button'], "
-                "[data-testid='mts-tariff-card-connect']"
-            ).count() > 0
-
-        page._use_mts_next_locators = marker_present or new_dom_present
-        page._mts_gpon_version_locked = True
-        mode = "new data-testid" if page._use_mts_next_locators else "legacy CSS"
-        source = MTS_YANDEX_EVENTS_STORAGE_KEY if marker_present else "initial DOM"
-        print(f"  [VERSION] MTS GPON: {mode} ({source}; locked for session)")
+        version, source = gpon_signal(page)
     except Exception as exc:
-        page._use_mts_next_locators = False
-        page._mts_gpon_version_locked = True
-        print(f"  [VERSION] ⚠️ Не удалось прочитать MTS GPON version marker: {exc}")
+        version, source = "unknown", "read_error"
+        print(f"  [VERSION] Не удалось определить тему GPON ({type(exc).__name__})")
+    page._gpon_signal = (version, source)
+    page._use_mts_next_locators = version == "Next"
+    page._mts_gpon_version_locked = version != "unknown"
+    print(f"  [VERSION] MTS GPON: {version} ({source})")
 
 
 def effective_mts_gpon_expected_forms(page: Page, forms: set[str]) -> set[str]:

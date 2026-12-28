@@ -724,6 +724,15 @@ def main() -> int:
     )
     save_current_state(current_failed_sites, current_failed_signatures)
 
+    if os.getenv("THEME_DIR") and ALERT_SUMMARY_ENABLED:
+        from scenarios.theme_coverage import summary_text
+
+        daily = Path("artifacts/theme-coverage/daily.json")
+        if daily.is_file():
+            report = json.loads(daily.read_text(encoding="utf-8"))
+            message = trim_message(message + "\n\n" + summary_text(report))
+            should_send = True
+
     OUT_FLAG_FILE.write_text("1" if should_send else "0", encoding="utf-8")
     OUT_MESSAGE_FILE.write_text(message, encoding="utf-8")
     print(message)
