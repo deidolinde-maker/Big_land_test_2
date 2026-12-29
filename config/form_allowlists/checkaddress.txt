@@ -82,9 +82,6 @@ https://mts-home-online.ru/moskva
 https://mts-home-online.ru/vladimir
 https://mts-home-online.ru/moskva/mobilnaya-svyaz
 # https://mts-home-online.ru/business
-https://internet-mts-home.online/
-https://internet-mts-home.online/moskva
-https://internet-mts-home.online/thanks
 # https://mts-internet.online
 # https://mts-internet.online/moskva
 # https://mts-internet.online/sankt-peterburg
@@ -136,16 +133,6 @@ https://moskva.rtk-ru.online/support
 https://moskva.rtk-ru.online/connect
 https://moskva.rtk-ru.online/rostelecom-domashnij-internet-proverit-adres
 https://moskva.rtk-ru.online/wi-fi-internet
-https://rt-internet.online/
-https://rt-internet.online/moskva
-https://rt-internet.online/samara
-https://rt-internet.online/thanks
-https://rtk-home-internet.ru
-https://rtk-home-internet.ru/moskva
-https://rtk-home-internet.ru/thanks
-https://rtk-internet.online
-https://rtk-internet.online/moskva
-https://rtk-internet.online/thanks
 https://rtk-home.ru
 https://rtk-home.ru/moskva
 https://beeline-ru.online/
@@ -199,13 +186,6 @@ https://beeline-ru.pro/moskovskaya_oblast
 https://beeline-ru.pro/sankt-peterburg
 https://beeline-ru.pro/barnaul
 https://beeline-ru.pro/thanks
-https://beeline-home.online/
-https://beeline-home.online/moskva
-https://beeline-home.online/thanks
-https://beelline-internet.ru/
-https://beelline-internet.ru/moskva
-https://beelline-internet.ru/sankt-peterburg
-https://beelline-internet.ru/thanks
 https://mega-premium.ru/
 https://mega-premium.ru/moskva
 https://mega-premium.ru/tilda/form1/submitted

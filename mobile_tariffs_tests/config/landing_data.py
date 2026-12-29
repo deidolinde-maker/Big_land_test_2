@@ -41,16 +41,6 @@ LANDINGS = [
         "expected_redirect_type": "either",
         "comment": "Аналог mts-home-gpon.ru, тот же селектор навигации.",
     },
-    {
-        "name": "MTS internet-mts-home.online",
-        "url": "https://internet-mts-home.online",
-        "nav_selector": "a[href='#mobile']",
-        "nav_text": "Мобильная связь",
-        "card_button_selector": ".button-mobile-application",
-        "expected_redirect_type": "either",
-        # В ТЗ URL указан без протокола — добавляем https://
-        "comment": "URL в ТЗ без протокола, используем https://. Навигация по якорю #mobile.",
-    },
     # ─────────────────── Beeline ───────────────────
     {
         "name": "Beeline beeline-internet.online",

@@ -3,16 +3,19 @@ from dataclasses import replace
 
 import pytest
 
+from landing_checks import run
 from landing_checks.run import plan
 from landing_checks.runtime import Incomplete
 from offline.test_landing_checks import FORM, server
 from scenarios.beeline import PHONE_TEST_VALUE
 from validation import user_flow
-from validation.config import cases
+from validation.config import pilot_cases as cases
 from validation.flow import validate
 
 
-def test_user_scope():
+def test_user_scope(monkeypatch):
+    monkeypatch.setattr(run, "cases", cases)
+    monkeypatch.setattr(user_flow, "cases", cases)
     (_, _, selected), = plan("validation", "user")
     assert sorted((x.action, x.field) for x in selected) == [
         ("missing", "house"), ("missing", "street"), ("partial", "phone")]
@@ -29,7 +32,8 @@ def test_user_scope():
     ("invalid", None), ("sent", AssertionError), ("spam", Incomplete),
     ("invalid_silent", AssertionError), ("invalid_first_error", None),
 ])
-def test_real_loopback_feedback(browser, server, status, exc):
+def test_real_loopback_feedback(browser, server, status, exc, monkeypatch):
+    monkeypatch.setattr(user_flow, "cases", cases)
     url, received = server
     received.clear()
     context = browser.new_context()

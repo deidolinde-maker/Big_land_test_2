@@ -1,16 +1,4 @@
 {
-  "https://beeline-home.online/": {
-    "missing": [
-      "undecided"
-    ],
-    "force_present": []
-  },
-  "https://beeline-home.online/moskva": {
-    "missing": [
-      "undecided"
-    ],
-    "force_present": []
-  },
   "https://beeline-internet.online/": {
     "missing": [
       "undecided"
@@ -214,24 +202,6 @@
     "force_present": []
   },
   "https://beeline-ru.pro/sankt-peterburg": {
-    "missing": [
-      "undecided"
-    ],
-    "force_present": []
-  },
-  "https://beelline-internet.ru/": {
-    "missing": [
-      "undecided"
-    ],
-    "force_present": []
-  },
-  "https://beelline-internet.ru/moskva": {
-    "missing": [
-      "undecided"
-    ],
-    "force_present": []
-  },
-  "https://beelline-internet.ru/sankt-peterburg": {
     "missing": [
       "undecided"
     ],

@@ -10,7 +10,7 @@ from validation.flow import controls
 
 # QA-confirmed applicability. Only the first two sites participate in the A/B test.
 CONFIRMED = ("beeline-internet.online", "online-beeline.ru")
-WP_ONLY = ("beeline-home.online", "beeline-ru.pro", "beelline-internet.ru")
+WP_ONLY = ("beeline-ru.pro",)
 VERSIONS = ("WordPress", "Next")
 SITE_VERSIONS = {**dict.fromkeys(CONFIRMED, VERSIONS), **dict.fromkeys(WP_ONLY, ("WordPress",))}
 FIELDS = ("street", "house", "phone")

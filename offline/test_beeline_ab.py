@@ -81,13 +81,11 @@ def synthetic(browser, versions, sent, script=SCRIPT):
 def test_ab_registry():
     (scope, target, cases), = plan("validation", "beeline-ab")
     assert scope == "beeline" and target.endswith("test_beeline_ab.py")
-    assert len(cases) == len({c.id for c in cases}) == 21
+    assert len(cases) == len({c.id for c in cases}) == 15
     versions = {
         "beeline-internet.online": ("WordPress", "Next"),
         "online-beeline.ru": ("WordPress", "Next"),
-        "beeline-home.online": ("WordPress",),
         "beeline-ru.pro": ("WordPress",),
-        "beelline-internet.ru": ("WordPress",),
     }
     assert {(c.url, c.profile, c.field) for c in cases} == {
         (f"https://{host}/", version, field)
@@ -111,7 +109,7 @@ def test_each_combination(browser, case):
 
 
 def test_wordpress_only_never_retries_or_accepts_next(browser):
-    case = next(c for c in ab.ab_cases() if c.url == "https://beeline-home.online/")
+    case = next(c for c in ab.ab_cases() if c.url == "https://beeline-ru.pro/")
     with pytest.raises(Incomplete):
         number_for(replace(case, profile="Next", id=case.id.replace("WordPress", "Next")))
     data, sent = {}, []

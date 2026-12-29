@@ -36,8 +36,14 @@ RULES = {
 
 
 def cases(group):
-    site = build_site_configs_from_brand_scope(scope="beeline")[URL]
+    site = build_site_configs_from_brand_scope(scope="beeline").get(URL)
+    if site is None:
+        return []  # The historical pilot is outside the active registry.
     if "checkaddress" not in site["_expected_form_types"]:
         raise ValueError("Нет ожидаемой формы пилота")
+    return pilot_cases(group)
+
+
+def pilot_cases(group):
     return [Case("beeline-home-" + key, "beeline", URL, "Москва", "checkaddress", PROFILE,
                  action, expected, field) for key, field, action, expected in RULES[group]]

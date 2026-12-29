@@ -11,7 +11,6 @@ from validation.config import PHONE, INVALID_PHONE
 
 @pytest.mark.parametrize("scope,url,attrs", [
     ("t2", "https://t2-ru.online/", 'class="header__phone phone-msk"'),
-    ("mts", "https://internet-mts-home.online/", 'class="PHONE"'),
 ])
 def test_footer_is_a_primary_contact_only_on_configured_templates(page, monkeypatch, scope, url, attrs):
     case = next(c for c in phones(scope) if c.url == url)

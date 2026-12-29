@@ -10,13 +10,7 @@ REGIONAL = "https://sankt-peterburg.beeline-ru.online/"
 # Scope of the phone suite only. Mega Premium uses internal call tracking.
 PHONE_EXCLUDED_HOSTS = {"mega-premium.ru"}
 
-# Approved public connection numbers, 2026-12-24. Apply only to these exact
-# registry URLs until Лист1 contains a layout rule for the domain.
-TEMPORARY_LAYOUT_NUMBERS = {
-    "https://beelline-internet.ru/": ("8003009452",),
-    "https://rt-internet.online/": ("4950194858", "4950194884"),
-    "https://rtk-home-internet.ru/": ("8002503274",),
-}
+TEMPORARY_LAYOUT_NUMBERS = {}
 
 CITIES = {"moskva": "Москва", "sankt-peterburg": "Санкт-Петербург", "barnaul": "Барнаул",
           "samara": "Самара", "vladimir": "Владимир", "birobidzhan": "Биробиджан"}
@@ -58,7 +52,7 @@ def phones(scope=None):
             slug = parts.path.strip("/") or parts.hostname.split(".")[0]
             region = CITIES.get(slug, site.get("city_name", ""))
             key = (parts.hostname + parts.path.rstrip("/")).replace("/", "-")
-            block = "footer" if brand == "t2" or parts.hostname == "internet-mts-home.online" else "header"
+            block = "footer" if brand == "t2" else "header"
             result.append(Case(f"{brand}-{key}-phone", brand, url, region, block, "auto",
                                "number", "Исходные текст и tel совпадают с эталоном, текущая ссылка соответствует тексту"))
         if WP in sites:

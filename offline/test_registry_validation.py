@@ -19,10 +19,10 @@ def test_daily_matrix():
     runs = list(plan("validation", "registry"))
     assert {r[0] for r in runs} == set(available_brand_scopes())
     cases = [c for scope, target, batch in runs for c in batch]
-    assert len(cases) == len({c.id for c in cases}) == 138
+    assert len(cases) == len({c.id for c in cases}) == 120
     assert all(c.scope == scope for scope, _, batch in runs for c in batch)
     urls = {url for scope in available_brand_scopes() for url in load_brand_scope_urls(scope)}
-    assert len(urls) == 44 and {c.url for c in cases} == urls
+    assert len(urls) == 38 and {c.url for c in cases} == urls
     for url in urls:
         count = 2 if urlsplit(url).hostname in {"online-beeline.ru", "beeline-internet.online"} else 1
         assert Counter(c.field for c in cases if c.url == url) == {

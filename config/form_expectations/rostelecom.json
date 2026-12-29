@@ -143,36 +143,6 @@
     ],
     "force_present": []
   },
-  "https://rt-internet.online/": {
-    "missing": [
-      "undecided"
-    ],
-    "force_present": []
-  },
-  "https://rt-internet.online/moskva": {
-    "missing": [
-      "undecided"
-    ],
-    "force_present": []
-  },
-  "https://rt-internet.online/samara": {
-    "missing": [
-      "undecided"
-    ],
-    "force_present": []
-  },
-  "https://rtk-home-internet.ru": {
-    "missing": [
-      "undecided"
-    ],
-    "force_present": []
-  },
-  "https://rtk-home-internet.ru/moskva": {
-    "missing": [
-      "undecided"
-    ],
-    "force_present": []
-  },
   "https://rtk-home.ru/business": {
     "missing": [
       "undecided"
@@ -192,12 +162,6 @@
       "undecided"
     ],
     "force_present": []
-  },
-  "https://rtk-internet.online/business": {
-    "missing": [],
-    "force_present": [
-      "business"
-    ]
   },
   "https://rtk-ru.online/bonusy": {
     "missing": [

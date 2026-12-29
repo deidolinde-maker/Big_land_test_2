@@ -17,18 +17,6 @@
     ],
     "force_present": []
   },
-  "https://internet-mts-home.online/": {
-    "missing": [
-      "undecided"
-    ],
-    "force_present": []
-  },
-  "https://internet-mts-home.online/moskva": {
-    "missing": [
-      "undecided"
-    ],
-    "force_present": []
-  },
   "https://magnitogorsk.mts-home.online/all-tariffs/tariff-6": {
     "missing": [
       "undecided"

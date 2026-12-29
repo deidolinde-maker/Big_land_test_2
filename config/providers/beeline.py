@@ -30,19 +30,5 @@ SITES = [
         "has_region_popup": True,
         "cities": ["Москва"],
     },
-    {
-        "base_url": "https://beeline-home.online/",
-        "has_checkaddress": False,
-        "has_business": False,
-        "has_region_popup": True,
-        "cities": ["Москва"],
-    },
-    {
-        "base_url": "https://beelline-internet.ru/",
-        "has_checkaddress": False,
-        "has_business": False,
-        "has_region_popup": True,
-        "cities": ["Москва"],
-    },
 ]
 

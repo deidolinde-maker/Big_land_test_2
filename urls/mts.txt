@@ -60,8 +60,6 @@ https://mts-home-gpon.ru/moskva
 https://mts-home-online.ru/
 https://mts-home-online.ru/moskva
 # https://mts-home-online.ru/business
-https://internet-mts-home.online/
-https://internet-mts-home.online/moskva
 # https://mts-internet.online
 # https://mts-internet.online/moskva
 # https://mts-internet.online/sankt-peterburg
