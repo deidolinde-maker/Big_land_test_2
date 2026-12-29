@@ -8,7 +8,7 @@ from config.brand_scope import available_brand_scopes
 from config.url_loader import build_site_configs_from_brand_scope
 from landing_checks.runtime import Case, Incomplete
 from landing_checks.visibility import center_in_view, obstruction
-from scenarios import beeline_next
+from scenarios import beeline_next, rtk_next
 from ui_checks.config import CITIES
 from validation.beeline_ab import FIELDS, SITE_VERSIONS, ab_cases
 from validation.config import NEGATIVE, PHONE_TEST_VALUE, STREET
@@ -72,6 +72,20 @@ SELECTORS = {
 
 
 def active_widget(page, case):
+    if case.scope == "rtk" and page.get_by_test_id("rtk-root").count():
+        rtk_next.detect(page)
+        if not rtk_next.active(page):
+            raise Incomplete("RTK Next вне зарегистрированного домена")
+        rtk_next.banners(page)
+        form = page.locator(rtk_next.HOME).filter(visible=True)
+        expect(form).to_have_count(1)
+        fields = {name: form.get_by_test_id(f"rtk-{name}-input") for name in FIELDS}
+        fields["submit"] = form.get_by_test_id("rtk-submit")
+        for control in fields.values():
+            expect(control).to_be_visible()
+        if not fields["submit"].evaluate("b => b.form === b.closest('form') && b.type === 'submit'"):
+            raise Incomplete("Не подтверждена кнопка активной формы")
+        return "RTK Next", form, fields
     form = page.locator('form:visible:has(input[type=tel]:visible)').filter(
         has=page.locator(SELECTORS["street"]).filter(visible=True)).first
     expect(form).to_be_visible(timeout=12000)
@@ -94,7 +108,7 @@ def active_widget(page, case):
 def click_position(button, data):
     # The address suggestions can cover the centre. Only click a visible part of this button.
     button.scroll_into_view_if_needed()
-    if data["actual_version"] == "MTS Next":
+    if data["actual_version"] in ("MTS Next", "RTK Next"):
         data["submit_obstruction"] = obstruction(button)
         if data["submit_obstruction"]:
             center_in_view(button)

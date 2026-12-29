@@ -26,6 +26,7 @@ from config.brand_scope import available_brand_scopes
 from alert_events import queue_alert_event
 from scenarios import form_entries as entries
 from scenarios import form_results as results
+from scenarios import rtk_next
 
 try:
     # Avoid UnicodeEncodeError on Windows consoles with cp1251.
@@ -839,6 +840,8 @@ def accept_cookie_banner(page: Page):
 
 
 def close_overlays(page: Page):
+    if rtk_next.active(page):
+        return rtk_next.banners(page)
     # Шаг 1: попап подтверждения региона (Beeline-сайты) — важен, идёт первым
     dismiss_region_popup(page)
 
@@ -1042,6 +1045,11 @@ def open_domru_mobile_city_burger(page: Page) -> bool:
 
 
 def close_popup_or_page(page: Page):
+    if rtk_next.active(page):
+        dialog = page.locator(rtk_next.DIALOG)
+        if dialog.is_visible():
+            dialog.get_by_test_id("rtk-form-close").click(timeout=4000)
+        return
     current = page.url.lower()
     if any(m in current for m in SUCCESS_URL_MARKERS):
         return
@@ -1111,6 +1119,10 @@ def safe_goto(
                 page.wait_for_timeout(1500)
                 continue
 
+            try:
+                rtk_next.detect(page)
+            except RuntimeError as exc:
+                return False, False, str(exc)
             print(f"  [NAV] {url}")
             return True, False, ""
         except Exception as e:
@@ -1351,7 +1363,15 @@ def verify_thanks_close_and_return(
             return False, f"страница не в состоянии Thanks ({page.url})"
 
         action = "none"
-        for sel in THANKS_RETURN_SELECTORS:
+        if rtk_next.active(page):
+            try:
+                page.get_by_test_id("rtk-thanks-home").click(timeout=5000)
+                if not _wait_until_left_success_url(page):
+                    return False, "RTK Next: не выполнен возврат с Thanks"
+                action = "rtk-thanks-home"
+            except Exception:
+                return False, "RTK Next: кнопка возврата недоступна"
+        for sel in (() if rtk_next.active(page) else THANKS_RETURN_SELECTORS):
             try:
                 btn = page.locator(sel).first
                 if btn.count() == 0 or not btn.is_visible():
@@ -1822,6 +1842,9 @@ def _stabilize_form_before_retry(page: Page, container, form_type: str) -> str:
 def fill_form(page: Page, container, form_type: str,
               has_name_field: bool = False,
               service_place_value: str | None = None) -> bool:
+    if rtk_next.active(page):
+        return form_type in {"checkaddress", "connection"} and rtk_next.fill(
+            sys.modules[__name__], page, container, form_type)
     cfg        = FORM_CONFIGS[form_type]
     no_house   = cfg.get("no_house", False)
     no_suggest = cfg.get("no_suggest", False)
@@ -2147,6 +2170,9 @@ def fill_form(page: Page, container, form_type: str,
 
 
 def find_submit(container, form_type: str):
+    if rtk_next.active(container.page):
+        submit = container.get_by_test_id("rtk-submit")
+        return submit if submit.count() == 1 and submit.is_visible() and submit.is_enabled() else None
     cfg    = FORM_CONFIGS[form_type]
     submit_selectors = [cfg["submit"]]
 
@@ -2177,6 +2203,8 @@ def submit_with_confirmation(
     last_submit = find_submit(container, form_type)
     if last_submit is None:
         return False
+    if rtk_next.active(page):
+        return rtk_next.submit(page, last_submit, form_type, PHONE_TEST_VALUE, timeout_ms)
 
     validation_errors = _collect_form_validation_errors(container)
     if validation_errors:
@@ -2237,7 +2265,7 @@ def submit_with_confirmation(
             elif cf7_status:
                 print(f"  [SUBMIT] CF7 feedback status='{cf7_status}'")
 
-            if is_firefox_browser(page):
+            if attempts > 1 and is_firefox_browser(page):
                 page.wait_for_timeout(900)
                 network_probe = _snapshot_submit_network(page)
                 new_probe_requests = sorted(network_probe - network_before)
@@ -2404,6 +2432,8 @@ def collect_popup_buttons(
     include_generic_buttons: bool = True,
     dedupe_css_by_text: bool = True,
 ) -> list:
+    if rtk_next.active(page):
+        return rtk_next.cards(page) if not allowed_form_hints or "connection" in allowed_form_hints else []
     return entries.collect(sys.modules[__name__], page, allowed_form_hints,
                            include_generic_buttons, dedupe_css_by_text)
 
@@ -2775,8 +2805,11 @@ def _run_popup_cycle(page: Page, buttons: list, base_url: str,
             log_error("navigation_failed", page, site_label, extra=nav_reason[:180])
             register_failure("navigation_failed", nav_reason[:180])
             continue
-        accept_cookie_banner(page)
-        close_mobile_burger_menu(page)
+        if rtk_next.active(page):
+            rtk_next.banners(page)
+        else:
+            accept_cookie_banner(page)
+            close_mobile_burger_menu(page)
 
         try:
             btn = btn_locator_fn(page, entry)
@@ -3091,6 +3124,8 @@ def process_inline_connection_form(
     (без popup-триггера), например rtk-home.ru/.../podklyuchenie-interneta.
     """
     print("\n[INLINE-CONNECTION] Проверка inline-формы connection")
+    if rtk_next.active(page):
+        return 0, 0, None, set()
     cfg = FORM_CONFIGS["connection"]
     container = page.locator("section, form, div").filter(
         has=page.locator(cfg["phone"])
@@ -3228,7 +3263,12 @@ def process_checkaddress_form(
     2) попап по кнопке .checkaddress_address_button
     """
     cfg = FORM_CONFIGS["checkaddress"]
-    container = entries.inline_address_form(page)
+    if rtk_next.active(page):
+        container = entries.visible_form(page, rtk_next.HOME, 5000)
+        if container is None:
+            return 0, 1, "RTK Next: первая адресная форма не найдена или неоднозначна"
+    else:
+        container = entries.inline_address_form(page)
 
     try:
         has_inline = container.count() > 0
@@ -3314,18 +3354,18 @@ def process_checkaddress_form(
         return 1, 0, None
 
     return_url_before_submit = page.url or base_url
-    results.stage("confirmation")
+    attempts = results.start_address_submit()
     ok = submit_with_confirmation(
         page,
         container,
         "checkaddress",
         timeout_ms=SUBMIT_CONFIRM_TIMEOUT_MS,
-        attempts=2,
+        attempts=attempts,
     )
     if not ok:
         return 0, 1, "подтверждение отправки не получено"
 
-    results.event("confirmed", "submit")
+    results.address_confirmed(PHONE_TEST_VALUE)
     thanks_ok, thanks_reason = verify_thanks_close_and_return(
         page,
         return_url_before_submit,
@@ -3630,6 +3670,9 @@ def _find_presence_trigger(page: Page, form_type: str):
 
 
 def _presence_container_has_required_fields(container, form_type: str, page=None) -> bool:
+    if rtk_next.active(page):
+        return all(container.get_by_test_id(key).is_visible() for key in (
+            "rtk-street-input", "rtk-house-input", "rtk-phone-input", "rtk-submit"))
     effective_form_type = "connection" if form_type == "connection_cards" else form_type
     cfg = FORM_CONFIGS.get(effective_form_type)
     if not cfg:
@@ -3658,6 +3701,13 @@ def _presence_check_one_form(page: Page, base_url: str, form_type: str) -> tuple
         return True, "business presence-check skipped while business steps are disabled"
 
     effective_form_type = "connection" if form_type == "connection_cards" else form_type
+    if rtk_next.active(page):
+        if effective_form_type == "connection":
+            return entries.card_presence(sys.modules[__name__], page)
+        if effective_form_type == "checkaddress":
+            form = page.locator(rtk_next.HOME).filter(visible=True)
+            return (form.count() == 1 and _presence_container_has_required_fields(form, form_type, page),
+                    "RTK Next: первая адресная форма")
     if form_type == "connection_cards":
         return entries.card_presence(sys.modules[__name__], page)
     if form_type == "undecided":

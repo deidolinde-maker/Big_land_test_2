@@ -6,13 +6,14 @@ from playwright.sync_api import TimeoutError as PlaywrightTimeout, expect
 
 from landing_checks.runtime import Incomplete
 from landing_checks.visibility import center_in_view, obstruction
-from scenarios import beeline_next
+from scenarios import beeline_next, rtk_next
 from ui_checks.config import REGIONAL
 from ui_checks.reference import layout_numbers, normalize
 from ui_checks.variants import signals
 
 # Connection lines only. Support and legal contact numbers are not layout references.
 SELECTORS = {
+    "RTK Next": "header a[data-testid=rtk-phone-connect], footer a[data-testid=rtk-phone-connect]",
     "WordPress": "header a.PHONE, footer a.PHONE",
     "Next": "header a:has([class*='phone-label']), footer a:has([class*='phone-label'])",
     "T2": "footer a.header__phone.phone-msk:not(p a)",
@@ -22,7 +23,7 @@ SELECTORS = {
 TRACKING_WAIT_MS = 5000
 LOAD_TIMEOUT_MS = 35000
 READ = r"""el => {
-    const node = el.querySelector('[class*=phone-number], [data-ct-phone-text], [data-testid*=phone-number]') || el;
+    const node = el.querySelector('[data-testid=rtk-connect-number], [class*=phone-number], [data-ct-phone-text], [data-testid*=phone-number]') || el;
     let text = (el.isConnected ? node.innerText : node.textContent).trim();
     if (el.matches('[data-testid=mts-header-phone], [data-testid=mts-footer-phone]')) {
         // Some GPON links wrap the connection caption and number together.
@@ -41,6 +42,7 @@ def original(page, html, scope, primary="header"):
         template.innerHTML = html;
         const root = template.content;
         const profile = scope === 't2' ? 'T2' :
+            scope === 'rtk' && root.querySelector('[data-testid=rtk-root]') ? 'RTK Next' :
             root.querySelector('header a[data-testid=mts-header-phone]') ? 'GPON Next' :
             root.querySelector('header a.header__contact[data-ct-phone]') ? 'MTS new' :
             root.querySelector(primary + ' a.PHONE') ? 'WordPress' :
@@ -264,7 +266,10 @@ def check_links(page, response, case, guard, data, directory):
     data["primary_block"] = primary
     host = urlsplit(case.url).hostname
     markers = signals(page, case.url, host, raw)
-    beeline_next.banners(page)
+    if profile == "RTK Next":
+        rtk_next.banners(page)
+    else:
+        beeline_next.banners(page)
     if case.action == "region":
         data["stage"] = "region"
         page.wait_for_load_state("load", timeout=LOAD_TIMEOUT_MS)

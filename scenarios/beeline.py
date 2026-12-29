@@ -2453,7 +2453,7 @@ def submit_with_confirmation(
             elif cf7_status:
                 print(f"  [SUBMIT] CF7 feedback status='{cf7_status}'")
 
-            if is_firefox_browser(page) and not (
+            if attempts > 1 and is_firefox_browser(page) and not (
                 _is_beeline_internet_ab_url(page.url) and beeline_next.active(page)
             ):
                 page.wait_for_timeout(900)
@@ -3546,18 +3546,18 @@ def process_checkaddress_form(
         return 1, 0, None
 
     return_url_before_submit = page.url or base_url
-    results.stage("confirmation")
+    attempts = results.start_address_submit()
     ok = submit_with_confirmation(
         page,
         container,
         "checkaddress",
         timeout_ms=SUBMIT_CONFIRM_TIMEOUT_MS,
-        attempts=2,
+        attempts=attempts,
     )
     if not ok:
         return 0, 1, "подтверждение отправки не получено"
 
-    results.event("confirmed", "submit")
+    results.address_confirmed(PHONE_TEST_VALUE)
     thanks_ok, thanks_reason = verify_thanks_close_and_return(
         page,
         return_url_before_submit,

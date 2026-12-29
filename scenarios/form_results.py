@@ -12,7 +12,7 @@ import allure
 import pytest
 from playwright.sync_api import Error
 
-from scenarios import theme_coverage as coverage, theme_session
+from scenarios import rtk_next, theme_coverage as coverage, theme_session, thanks_phone
 
 
 _current = ContextVar("brand_form_results", default=None)
@@ -25,6 +25,8 @@ def clean_detail(text):
 
 
 def _version(page):
+    if isinstance(getattr(page, "_rtk_next", None), bool):
+        return "Next" if rtk_next.active(page) else "WordPress"
     if getattr(page, "_use_mts_next_locators", False) or getattr(page, "_beeline_next", False):
         return "Next"
     return (getattr(page, "_mts_site_version", None) or getattr(page, "_console_site_version", None)
@@ -106,6 +108,11 @@ class FormResults:
             "service_mode": driver.normalize_service_mode(cfg.get("_service_mode", driver.SERVICE_MODE_ALL)),
         }
         self.scope = driver.SCOPE
+        self.reserve_started = None
+        self.reserve_pilot = self.submit and thanks_phone.selected(self.scope, cfg)
+        self.next_candidate = self.submit and thanks_phone.next_candidate(self.scope, cfg)
+        if self.reserve_pilot:
+            self.info["reserve_phone"] = {"status": "incomplete", "reason": "no_confirmation"}
         self.tracked = coverage.target(self.scope, self.info["url"]) and cfg.get("_brand_scope") == self.scope
         self.order = None
         if self.tracked:
@@ -224,6 +231,33 @@ def stage(name):
             if key in run.order.sent:
                 raise AssertionError("Beeline Next: POST уже зафиксирован для этой формы")
             run.order.start(key)
+
+
+def start_address_submit():
+    """One click for CL-035. Keep legacy retries outside the pilot."""
+    stage("confirmation")
+    run = _current.get()
+    if run and run.next_candidate and rtk_next.active(run.page):
+        run.reserve_pilot = True
+        run.info["reserve_phone"] = {"status": "incomplete", "reason": "no_confirmation"}
+    if run and run.reserve_pilot:
+        run.reserve_started = run.page.evaluate("Date.now()")
+        return 1
+    return 2
+
+
+def address_confirmed(test_phone):
+    event("confirmed", "submit")
+    run = _current.get()
+    if run is None or run.reserve_started is None:
+        return
+    started, run.reserve_started = run.reserve_started, None
+    result = thanks_phone.check(run.page, run.scope, test_phone, started)
+    run.info["reserve_phone"] = result
+    allure.attach(json.dumps(result, ensure_ascii=False), name="CL-035 · Резервный номер",
+                  attachment_type=allure.attachment_type.JSON)
+    if result["status"] == "failed":
+        run.pending[("checkaddress", "reserve")] = result["step"] + "/" + result["reason"]
 
 
 def event(status, step, reason=""):

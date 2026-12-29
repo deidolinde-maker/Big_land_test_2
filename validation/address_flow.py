@@ -15,6 +15,8 @@ from validation.user_flow import Observation, test_number, verify_result, wait_f
 
 
 def options(form, key):
+    if form.get_attribute("data-testid") == "rtk-home-first-form":
+        return form.get_by_test_id(f"rtk-{key}-list").get_by_test_id("rtk-suggestion").filter(visible=True)
     return form.locator(f"#{key}-list .autocomplete-item, #{key}-list li, "
                         f"[data-testid=mts-address-{key}-suggestion], .{key}-results .address-item, "
                         "[class*=suggestions] li button, .autocomplete-item, "

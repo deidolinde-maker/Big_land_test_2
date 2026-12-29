@@ -255,10 +255,16 @@ def _listen_version(current_page):
 @pytest.fixture
 def page(request):
     """Shared A/B session on MTS. Only the exact pilot root uses preselection on Beeline."""
+    from scenarios import thanks_phone
     from scenarios.theme_coverage import BEELINE, ROOTS
 
     scope = request.config.getoption("--brand-scope", default=None)
     scenario = getattr(getattr(request.node, "callspec", None), "params", {}).get("scenario_cfg", {})
+    if thanks_phone.selected(scope, scenario) or thanks_phone.next_candidate(scope, scenario):
+        # The Jenkins archive includes raw videos, even if Allure never attaches them.
+        request.node._private_thanks = True
+        request.node.add_marker(pytest.mark.browser_context_args(
+            record_video_dir=None, record_video_size=None), append=False)
     shared = is_ab_scope(scope) or (scope == BEELINE and scenario.get("base_url") == ROOTS[BEELINE])
     context = request.getfixturevalue("brand_context" if shared else "context")
     current_page = context.new_page()
@@ -294,6 +300,8 @@ def pytest_runtest_makereport(item, call):
     outcome = yield
     report = outcome.get_result()
     setattr(item, f"rep_{report.when}", report)
+    if getattr(item, "_private_thanks", False):
+        return
 
     if report.when == "call":
         page = item.funcargs.get("page")

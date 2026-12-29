@@ -18,10 +18,13 @@ def runBrand(String fixedScope) {
       def testFile = "scenarios/${fixedScope}.py"
       def trackThemes = fixedScope in ['mts_gpon_ab', 'mts_home_online_ab', 'beeline']
       def themeEnv = trackThemes ? [
-        'TEST_ENV=prod',
         'THEME_DIR=/var/lib/jenkins/shared/big_land_test_2/theme-coverage',
         "THEME_RETRIES=${params.THEME_RETRIES ?: '1'}"
       ] : []
+
+      def reservePilot = fixedScope in ['rtk', 'beeline', 'mts']
+      def reserveEnv = reservePilot ? ['THANKS_RESERVE_DIR=/var/lib/jenkins/shared/big_land_test_2/reserve-phone'] : []
+      def targetEnv = (trackThemes || reservePilot) ? ['TEST_ENV=prod'] : []
 
       withCredentials([
         string(credentialsId: 'browser_proxy_creds', variable: 'BROWSER_PROXY'),
@@ -29,7 +32,7 @@ def runBrand(String fixedScope) {
         string(credentialsId: 'telegram_proxy_auth_secret', variable: 'TELEGRAM_PROXY_AUTH_SECRET'),
         string(credentialsId: telegramCredId, variable: 'TELEGRAM_PROXY_CREDS'),
       ]) {
-        withEnv(themeEnv + [
+        withEnv(themeEnv + targetEnv + reserveEnv + [
           "RUN_MODE=brand-oriented",
           "BRAND_SCOPE=${fixedScope}",
           "PROVIDER_SCOPE=${fixedScope}",

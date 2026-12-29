@@ -153,6 +153,9 @@ def collect(driver, page, allowed, generic, dedupe):
 
 def locate(page, entry):
     """Re-resolve by selector and ordinal within the same selector after navigation."""
+    if entry.get("rtk_card"):
+        from scenarios.rtk_next import card_button
+        return card_button(page, entry)
     if entry.get("beeline_card"):
         button = page.locator(entry["css"]).nth(entry["css_nth"])
         expect(button).to_have_text(re.compile("^подключить$", re.I), timeout=5000)
@@ -169,6 +172,8 @@ def locate(page, entry):
 
 
 def click(page, button, entry):
+    if entry.get("rtk_card"):
+        return button.click(timeout=7000)
     if entry.get("beeline_card"):
         from scenarios.beeline_next import click_card
         return click_card(page, button, entry)
@@ -215,6 +220,10 @@ def visible_form(page, selector, timeout_ms):
 
 
 def wait_for_entry(driver, page, entry, form_hint, timeout_ms=10_000):
+    if entry.get("rtk_card"):
+        from scenarios.rtk_next import TARIFF
+        form = visible_form(page, TARIFF, timeout_ms)
+        return ("connection", form) if form is not None else (None, None)
     if entry.get("beeline_card"):
         from scenarios.beeline_next import DIALOG, ADDRESS
         form = visible_form(page, f"{DIALOG} {ADDRESS}", timeout_ms)

@@ -86,7 +86,7 @@ def collect(env):
             data = details(path, result, case)
             step = STEPS.get(data.get("stage")) or STEPS.get(case.field) or "Проверка телефона"
             version = data.get("actual_version")
-            if version not in ("WordPress", "Next", "MTS Next", "WP Address"):
+            if version not in ("WordPress", "Next", "MTS Next", "RTK Next", "WP Address"):
                 version = ""
             kind = "skip" if status == "skipped" else "error"
             site = case.url.removeprefix("https://").rstrip("/")
