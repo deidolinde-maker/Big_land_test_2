@@ -109,7 +109,7 @@ def landing(browser, monkeypatch, tmp_path):
             return r.fulfill(content_type="text/html; charset=utf-8", body=html)
         sent.append(q.url)
         if q.url == nxt.ORDER:
-            return r.fulfill(json=dict(success=True, rtkUuid="local-id", rtkFirst=True))
+            return r.fulfill(json=dict(success=True, rtkUuid=f"local-id-{sent.count(nxt.ORDER)}", rtkFirst=True))
         if q.url == nxt.CHANGE:
             return r.fulfill(status=503 if getattr(page, "_simulate_503", False) else 204)
         return r.abort()
@@ -129,11 +129,9 @@ def test_sender_keeps_existing_form_count(landing, suffix):
     assert report["status"] == "passed"
     assert [(e["form"], e["version"]) for e in report["attempts"]] == [
         ("checkaddress", "Next"), ("connection", "Next")]
-    if suffix:
-        assert sent == [nxt.ORDER, nxt.ORDER] and "reserve_phone" not in report
-    else:
-        assert sent == [nxt.ORDER, nxt.CHANGE, nxt.ORDER]
-        assert report["reserve_phone"] == dict(status="passed", step="readback", http=204, posts=1)
+    assert sent == [nxt.ORDER, nxt.CHANGE, nxt.ORDER, nxt.CHANGE]
+    assert report["reserve_phone"] == dict(status="passed", step="readback", http=204, posts=1)
+    assert [event["reserve_phone"]["posts"] for event in report["attempts"]] == [1, 1]
     assert all(x not in json.dumps(report) for x in ("local-id", phones.RESERVE_PHONE, rtk.PHONE_TEST_VALUE))
 
 
@@ -163,7 +161,7 @@ def test_reserve_bound_to_one_order(landing, mode, expected, count):
     if mode == "retry":
         page.wait_for_timeout(350)
         assert result["http"] == 503
-        assert phones.check(page, "rtk", rtk.PHONE_TEST_VALUE, 1)["reason"] == "daily_attempt_not_confirmed"
+        assert phones.check(page, "rtk", rtk.PHONE_TEST_VALUE, 1)["reason"] == "previous_update_unconfirmed"
     assert result["status"] == ("skipped" if mode == "not_first" else "failed")
     assert result["reason"] == expected and sent == [nxt.CHANGE]*count
 
@@ -180,14 +178,15 @@ def test_wordpress_uses_original_selectors_and_mixed_session_stops(landing):
     assert not sent
 
 
-def test_wp_and_next_share_one_daily_attempt(landing):
+def test_same_receipt_does_not_trigger_a_second_update(landing):
     page, sent, _ = landing
     page.goto(nxt.ROOT)
     nxt.detect(page)
     page._rtk_receipt = ("local-id", True)
-    marker, _ = phones.claim("rtk")
+    page.goto(nxt.THANKS)
+    marker, _ = phones.claim("rtk", "local-id")
     marker.write_text('{"status":"passed"}', encoding="utf-8")
-    assert phones.check(page, "rtk", rtk.PHONE_TEST_VALUE, 1)["reason"] == "already_attempted_today"
+    assert phones.check(page, "rtk", rtk.PHONE_TEST_VALUE, 1)["reason"] == "application_already_checked"
     assert not sent
 
 

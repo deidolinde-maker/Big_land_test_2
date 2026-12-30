@@ -36,21 +36,36 @@ def _version(page):
 class OrderResponse:
     """Link a single same-origin order response to this submit only. Never export the ID."""
 
-    def __init__(self, page):
+    def __init__(self, page, host="beeline-internet.online"):
+        self.host = host
         self.page = page
         self.requests = []
         self.sent = set()
         self.finished = set()
         self.armed = False
         page.on("request", self._request)
+        page.on("response", self._response)
         page.on("requestfinished", self._finished)
 
     def _request(self, request):
         if self.armed and request.method == "POST":
             url = urlsplit(request.url)
-            if (url.scheme, url.netloc, url.path) == ("https", "beeline-internet.online", "/api/orders"):
+            if (url.scheme, url.netloc, url.path) == ("https", self.host, "/api/orders"):
                 self.requests.append(request)
                 self.sent.add(self.key)
+
+    def _response(self, response):
+        request = response.request
+        if self.armed and request in self.requests:
+            # Read before a full navigation to Thanks discards the response body.
+            # Keep only the fields needed to bind this one request.
+            try:
+                if response and response.ok:
+                    body = response.json()
+                    if isinstance(body, dict) and request in self.requests:
+                        self.body = {key: body.get(key) for key in ("success", "beelineUuid", "mtsThanksReceipt", "order_id")}
+            except (Error, ValueError):
+                pass
 
     def _finished(self, request):
         if self.armed and request in self.requests:
@@ -58,6 +73,8 @@ class OrderResponse:
 
     def start(self, key):
         self.key = key
+        self.receipt = None
+        self.body = None
         self.requests.clear()
         self.finished.clear()
         self.armed = True
@@ -80,7 +97,13 @@ class OrderResponse:
                 if response:
                     data["http"] = response.status
                     if response.ok:
-                        body = response.json()
+                        body = self.body if self.body is not None else response.json()
+                        if isinstance(body, dict) and body.get("success") is not False:
+                            # Kept in memory for the current form only, never in Allure.
+                            if self.host == "mts-home-gpon.ru":
+                                self.receipt = (body.get("mtsThanksReceipt"), self.requests[0])
+                            elif body.get("success") is True:
+                                self.receipt = (body.get("beelineUuid"), self.requests[0])
                         data["linked"] = (
                             isinstance(body, dict) and body.get("success") is not False
                             and bool(re.fullmatch(r"[1-9]\d{0,19}", str(body.get("order_id", ""))))
@@ -92,6 +115,7 @@ class OrderResponse:
 
     def close(self):
         self.page.remove_listener("request", self._request)
+        self.page.remove_listener("response", self._response)
         self.page.remove_listener("requestfinished", self._finished)
 
 
@@ -109,10 +133,7 @@ class FormResults:
         }
         self.scope = driver.SCOPE
         self.reserve_started = None
-        self.reserve_pilot = self.submit and thanks_phone.selected(self.scope, cfg)
-        self.next_candidate = self.submit and thanks_phone.next_candidate(self.scope, cfg)
-        if self.reserve_pilot:
-            self.info["reserve_phone"] = {"status": "incomplete", "reason": "no_confirmation"}
+        self.reserve_enabled = self.submit and thanks_phone.selected(self.scope, cfg)
         self.tracked = coverage.target(self.scope, self.info["url"]) and cfg.get("_brand_scope") == self.scope
         self.order = None
         if self.tracked:
@@ -152,8 +173,8 @@ class FormResults:
             else:
                 mode = "aria" if getattr(self.page, "_beeline_next", False) else "css"
             event.update(at=coverage.now().isoformat(), version=version, version_source=source, locator_mode=mode)
-            if self.order and self.order.armed and status in {"confirmed", "failed"}:
-                event["order_response"] = self.order.finish()
+        if self.order and self.order.armed and status in {"confirmed", "failed"}:
+            self.events[-1]["order_response"] = self.order.finish()
         if status in {"confirmed", "prepared"}:
             self.completed.add(self.form)
             if status == "confirmed":
@@ -226,38 +247,51 @@ def stage(name):
     run = _current.get()
     if run is not None:
         run.stage = name
+        # GPON and online-beeline lock the actual engine after the first navigation.
+        if name == "confirmation" and run.reserve_enabled and not run.order and (
+                getattr(run.page, "_beeline_next", False) or getattr(run.page, "_use_mts_next_locators", False)):
+            run.order = OrderResponse(run.page, urlsplit(run.info["url"]).hostname)
         if name == "confirmation" and run.order:
             key = (run.form, run.service)
-            if key in run.order.sent:
-                raise AssertionError("Beeline Next: POST уже зафиксирован для этой формы")
+            if run.scope == coverage.BEELINE and key in run.order.sent:
+                raise AssertionError("Next: POST уже зафиксирован для этой формы")
             run.order.start(key)
 
 
-def start_address_submit():
-    """One click for CL-035. Keep legacy retries outside the pilot."""
-    stage("confirmation")
+def start_submit():
+    """Arm only for the existing home sender. Never retry a possible creation."""
     run = _current.get()
-    if run and run.next_candidate and rtk_next.active(run.page):
-        run.reserve_pilot = True
-        run.info["reserve_phone"] = {"status": "incomplete", "reason": "no_confirmation"}
-    if run and run.reserve_pilot:
+    stage("confirmation")
+    if not run or not run.reserve_enabled:
+        return 2
+    run.reserve_started = None
+    if (run.form in thanks_phone.HOME_FORMS
+            and run.service in (None, "", "В квартиру", "В частный дом")):
         run.reserve_started = run.page.evaluate("Date.now()")
+        run.info.setdefault("reserve_phone", {"status": "incomplete", "reason": "no_confirmation"})
         return 1
     return 2
 
 
-def address_confirmed(test_phone):
+def submit_confirmed(test_phone):
     event("confirmed", "submit")
     run = _current.get()
     if run is None or run.reserve_started is None:
         return
     started, run.reserve_started = run.reserve_started, None
-    result = thanks_phone.check(run.page, run.scope, test_phone, started)
-    run.info["reserve_phone"] = result
-    allure.attach(json.dumps(result, ensure_ascii=False), name="CL-035 · Резервный номер",
+    result = thanks_phone.check(run.page, run.scope, test_phone, started,
+                                url=run.info["url"], service=run.service,
+                                receipt=run.order.receipt if run.order else None)
+    run.events[-1]["reserve_phone"] = result
+    # Keep the old summary for consumers, with failures taking priority.
+    priority = {"failed": 3, "incomplete": 2, "passed": 1, "skipped": 0}
+    previous = run.info["reserve_phone"]
+    if previous.get("reason") == "no_confirmation" or priority[result["status"]] >= priority[previous["status"]]:
+        run.info["reserve_phone"] = result
+    allure.attach(json.dumps(result, ensure_ascii=False), name="CL-035 · " + run.form,
                   attachment_type=allure.attachment_type.JSON)
     if result["status"] == "failed":
-        run.pending[("checkaddress", "reserve")] = result["step"] + "/" + result["reason"]
+        run.pending[(run.form, run.service, "reserve", len(run.events))] = result["step"] + "/" + result["reason"]
 
 
 def event(status, step, reason=""):
@@ -383,8 +417,6 @@ def run_brand_forms(driver, page, cfg, effective_forms=None, detect=None):
     try:
         if detect:
             detect(page, cfg["base_url"], brand_run=True)
-        if run.tracked and run.scope == coverage.BEELINE and getattr(page, "_beeline_next", False):
-            run.order = OrderResponse(page)
         _execute(driver, run, cfg, effective_forms)
         status = "passed" if run.submit else "prepared"
     except pytest.skip.Exception as exc:

@@ -124,8 +124,7 @@ def submit(page, button, form_type, primary, timeout):
         page.get_by_test_id("rtk-thanks-result").wait_for(timeout=8000)
         if blocked:
             return False
-        if form_type == "checkaddress":
-            page._rtk_receipt = (body.get("rtkUuid"), body.get("rtkFirst"))
+        page._rtk_receipt = (body.get("rtkUuid"), body.get("rtkFirst"))
         return True
     except (Error, ValueError, AttributeError):
         return False

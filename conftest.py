@@ -183,7 +183,14 @@ def brand_context(browser, browser_context_args, pytestconfig):
     from scenarios.theme_session import choose_context
 
     scope = pytestconfig.getoption("--brand-scope")
-    context = choose_context(browser, browser_context_args, scope, _listen_version)
+    # A session-scoped context does not inherit per-test video markers.
+    from scenarios.thanks_phone import BRANDS
+    args = dict(browser_context_args)
+    if scope in BRANDS:
+        args.pop("record_video_dir", None)
+        args.pop("record_video_size", None)
+        args["service_workers"] = "block"
+    context = choose_context(browser, args, scope, _listen_version)
     yield context
     context.close()
 
@@ -260,11 +267,11 @@ def page(request):
 
     scope = request.config.getoption("--brand-scope", default=None)
     scenario = getattr(getattr(request.node, "callspec", None), "params", {}).get("scenario_cfg", {})
-    if thanks_phone.selected(scope, scenario) or thanks_phone.next_candidate(scope, scenario):
+    if thanks_phone.selected(scope, scenario):
         # The Jenkins archive includes raw videos, even if Allure never attaches them.
         request.node._private_thanks = True
         request.node.add_marker(pytest.mark.browser_context_args(
-            record_video_dir=None, record_video_size=None), append=False)
+            record_video_dir=None, record_video_size=None, service_workers="block"), append=False)
     shared = is_ab_scope(scope) or (scope == BEELINE and scenario.get("base_url") == ROOTS[BEELINE])
     context = request.getfixturevalue("brand_context" if shared else "context")
     current_page = context.new_page()

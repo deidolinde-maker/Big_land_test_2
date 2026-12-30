@@ -10,6 +10,11 @@ from scenarios import form_results, thanks_phone as phones
 # Approved test pair. The fixture intercepts all browser requests.
 PRIMARY = "1111111111"
 OTHER = "9999999999"
+FIXTURES = {
+    "rtk": ("https://rtk-ru.online/", "tilda/form1/submitted"),
+    "beeline": ("https://beeline-ru.online/", "thanks"),
+    "mts": ("https://mts-home.online/", "tilda/form1/submitted"),
+}
 APP = "application-local-test"
 EVENT = "event-local-test"
 HTML = """
@@ -86,7 +91,7 @@ def local(browser, tmp_path, monkeypatch):
     page = ctx.new_page()
     requests = []
 
-    def setup(scope, mode="ok"):
+    def setup(scope, mode="ok", *, url=None, application=APP):
         def route(r):
             if r.request.resource_type == "document":
                 return r.fulfill(content_type="text/html", body=HTML)
@@ -97,7 +102,7 @@ def local(browser, tmp_path, monkeypatch):
             requests.append(r.request.url)
             if mode == "lost":
                 return r.abort()
-            state = dict(application_id=APP, original_phone="7"+PRIMARY,
+            state = dict(application_id=application, original_phone="7"+PRIMARY,
                          events=[dict(kind="reserve", phone="7"+OTHER, event_id=EVENT)])
             if mode == "missing":
                 state["events"] = []
@@ -108,24 +113,24 @@ def local(browser, tmp_path, monkeypatch):
             return r.fulfill(status=503 if mode == "server" else 200, json={"state": state})
 
         ctx.route("**/*", route)
-        page.goto("".join(phones.PILOT[scope]))
-        page.evaluate(SETUP, dict(scope=scope, primary=PRIMARY, id=APP, mode=mode))
+        page.goto(url or "".join(FIXTURES[scope]))
+        page.evaluate(SETUP, dict(scope=scope, primary=PRIMARY, id=application, mode=mode))
         return page, requests
 
     yield setup
     ctx.close()
 
 
-@pytest.mark.parametrize("scope", list(phones.PILOT))
+@pytest.mark.parametrize("scope", list(FIXTURES))
 def test_one_update_for_each_brand(local, scope):
     page, requests = local(scope)
     result = phones.check(page, scope, PRIMARY, 50)
     assert result == dict(status="passed", step="readback", http=200, posts=1)
-    assert phones.check(page, scope, PRIMARY, 50)["reason"] == "already_attempted_today"
-    assert requests == [phones.PILOT[scope][0]+"wp-json/"+scope+"/v1/thanks-phone/accept"]
+    assert phones.check(page, scope, PRIMARY, 50)["reason"] == "application_already_checked"
+    assert requests == [FIXTURES[scope][0]+"wp-json/"+scope+"/v1/thanks-phone/accept"]
 
 
-@pytest.mark.parametrize("scope", list(phones.PILOT))
+@pytest.mark.parametrize("scope", list(FIXTURES))
 def test_waits_before_typing_when_history_is_late(local, scope):
     page, requests = local(scope, "history_delayed")
     result = phones.check(page, scope, PRIMARY, 50)
@@ -168,39 +173,48 @@ def test_reject_invalid_or_duplicate_number(value, monkeypatch):
 
 
 def test_exact_registry():
-    for scope, (root, _) in phones.PILOT.items():
+    selected = []
+    from config.brand_scope import available_brand_scopes
+    for scope in available_brand_scopes():
         cases = build_site_configs_from_brand_scope(scope=scope)
-        assert [url for url, cfg in cases.items() if phones.selected(scope, cfg)] == [root]
-        assert not phones.selected(scope, {"base_url": root})
-        assert not phones.selected(scope, {"base_url": root+"moskva", "_brand_scope": scope})
+        for url, cfg in cases.items():
+            assert phones.selected(scope, cfg) == (scope in phones.BRANDS)
+            if phones.selected(scope, cfg):
+                selected.append(url)
+            assert not phones.selected(scope, {"base_url": url})
+        assert not phones.selected(scope, {"base_url": "https://example.invalid/", "_brand_scope": scope})
+    assert len(set(selected)) == len(selected) == 24
 
 
 def test_no_false_recovery_after_a_timeout(local):
     page, requests = local("beeline", "lost")
     assert phones.check(page, "beeline", PRIMARY, 50)["status"] == "failed"
     retry = phones.check(page, "beeline", PRIMARY, 50)
-    assert retry["status"] == "failed" and retry["reason"] == "daily_attempt_not_confirmed"
+    assert retry["status"] == "failed" and retry["reason"] == "previous_update_unconfirmed"
     assert len(requests) == 1
 
 
-def test_concurrent_daily_claims_are_isolated_by_scope_and_environment(tmp_path, monkeypatch):
+def test_concurrent_claims_are_isolated_by_application_brand_and_environment(tmp_path, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
 
     monkeypatch.setenv("THANKS_RESERVE_DIR", str(tmp_path))
     monkeypatch.setenv("TEST_ENV", "stage")
     with ThreadPoolExecutor(max_workers=4) as pool:
-        assert sum(won for _, won in pool.map(phones.claim, ["rtk"] * 8)) == 1
-    assert phones.claim("mts")[1]
+        assert sum(won for _, won in pool.map(lambda scope: phones.claim(scope, APP), ["rtk"] * 8)) == 1
+    assert phones.claim("mts", APP)[1]
+    assert not phones.claim("mts_gpon_ab", APP)[1]
+    assert phones.claim("rtk", APP + "-second")[1]
+    assert APP not in str(list(tmp_path.rglob("*")))
     monkeypatch.setenv("TEST_ENV", "prod")
-    assert phones.claim("rtk")[1]
+    assert phones.claim("rtk", APP)[1]
 
 
-@pytest.mark.parametrize("scope", list(phones.PILOT))
+@pytest.mark.parametrize("scope", list(FIXTURES))
 @pytest.mark.parametrize("mode", ["ok", "missing", "regional"])
 def test_actual_brand_handler(local, scope, mode, monkeypatch):
     driver = importlib.import_module("scenarios."+scope)
     page, requests = local(scope, mode)
-    url = phones.PILOT[scope][0]
+    url = FIXTURES[scope][0]
     if mode == "regional":
         url += "moskva"
     cfg = dict(base_url=url, _brand_scope=scope, _source_mode="url_file",
@@ -242,3 +256,77 @@ def test_actual_brand_handler(local, scope, mode, monkeypatch):
         assert "reserve_phone" not in run.info
     else:
         assert run.info["reserve_phone"]["status"] == {"ok": "passed", "missing": "failed"}[mode]
+
+
+@pytest.mark.parametrize("scope,url", [
+    (scope, url) for scope in phones.BRANDS for url in build_site_configs_from_brand_scope(scope=scope)
+])
+def test_wp_contract_on_each_registered_origin(local, scope, url):
+    from urllib.parse import urlsplit
+
+    brand = phones.BRANDS[scope]
+    root = "https://" + urlsplit(url).netloc + "/"
+    path = "tilda/form1/submitted" if urlsplit(url).hostname in (
+        "rtk-home.ru", "rtk-ru.online", "beeline-internet.online", "mts-home.online",
+        "mts-home-gpon.ru", "mts-home-online.ru") else "thanks"
+    page, requests = local(brand, url=root + path + "?source=fixture")
+    result = phones.check(page, scope, PRIMARY, 50, url=url)
+    assert result["status"] == "passed"
+    assert requests == [root + "wp-json/" + brand + "/v1/thanks-phone/accept"]
+
+
+@pytest.mark.parametrize("scope,segment", [("rtk", "private_house"), ("beeline", "private_house"),
+                                           ("mts_gpon_ab", "house")])
+def test_private_house_is_bound_to_the_chosen_service(local, scope, segment):
+    brand = phones.BRANDS[scope]
+    url = next(iter(build_site_configs_from_brand_scope(scope=scope)))
+    page, requests = local(brand, url=url + "thanks")
+    page.evaluate("""([brand, segment]) => {
+        const key = brand + '_thanks_phone_seed_v1'
+        const seed = JSON.parse(localStorage.getItem(key))
+        localStorage.setItem(key, JSON.stringify({...seed, segment}))
+    }""", [brand, segment])
+    assert phones.check(page, scope, PRIMARY, 50, url=url, service="В квартиру")["status"] == "failed"
+    assert not requests
+    assert phones.check(page, scope, PRIMARY, 50, url=url, service="В частный дом")["status"] == "passed"
+    assert len(requests) == 1
+
+
+def test_each_home_application_has_its_own_result_and_failure_survives(local):
+    from scenarios import rtk
+
+    url = FIXTURES["rtk"][0]
+    page, requests = local("rtk")
+    run = form_results.FormResults(rtk, page, {"base_url": url, "_brand_scope": "rtk"})
+    token = form_results._current.set(run)
+    try:
+        for i, form in enumerate(("checkaddress", "connection", "undecided", "profit")):
+            run.begin(form, "fixture")
+            assert form_results.start_submit() == 1
+            local("rtk", "server" if i == 0 else "ok", application=APP + str(i))
+            page.evaluate("""() => {
+                const key='rtk_thanks_phone_seed_v1'
+                const seed=JSON.parse(localStorage.getItem(key))
+                localStorage.setItem(key,JSON.stringify({...seed,ts:Date.now()}))
+            }""")
+            form_results.submit_confirmed(PRIMARY)
+        assert [a["reserve_phone"]["status"] for a in run.events] == ["failed", "passed", "passed", "passed"]
+        assert len(requests) == 4 and run.pending and run.info["reserve_phone"]["status"] == "failed"
+        for form, service in [("business", None), ("connection", "Мобильная связь")]:
+            run.begin(form, "fixture", service)
+            assert form_results.start_submit() == 2
+            form_results.submit_confirmed(PRIMARY)
+            assert "reserve_phone" not in run.events[-1]
+        assert len(requests) == 4
+    finally:
+        form_results._current.reset(token)
+
+
+def test_absent_reserve_never_causes_resubmission(local, monkeypatch):
+    page, requests = local("beeline", url="https://beeline-ru.pro/thanks")
+    page.set_content("<main>Спасибо</main>")
+    monkeypatch.setattr(phones, "TIMEOUT", 120)
+    result = phones.check(page, "beeline", PRIMARY, 50, url="https://beeline-ru.pro/")
+    assert result == {"status": "skipped", "reason": "reserve_not_available"}
+    assert phones.check(page, "beeline", PRIMARY, 50, url=FIXTURES["beeline"][0])["status"] == "failed"
+    assert not requests

@@ -2243,6 +2243,8 @@ def submit_with_confirmation(
                     last_submit.scroll_into_view_if_needed()
                     last_submit.click(force=True)
                 except Exception:
+                    if attempts == 1:
+                        return False
                     # Форма могла перерендериться — пробуем найти submit снова
                     last_submit = find_submit(container, form_type)
                     if last_submit is None:
@@ -2526,17 +2528,17 @@ def process_auto_profit_popup(
 
     if REALLY_SUBMIT:
         return_url_before_submit = page.url or base_url
-        results.stage("confirmation")
+        attempts = results.start_submit()
         ok = submit_with_confirmation(
             page,
             container,
             form_type,
             timeout_ms=SUBMIT_CONFIRM_TIMEOUT_MS,
-            attempts=2,
+            attempts=attempts,
         )
         if ok:
             print("  [AUTO-PROFIT] ✅ Заявка принята")
-            results.event("confirmed", "submit")
+            results.submit_confirmed(PHONE_TEST_VALUE)
             thanks_ok, thanks_reason = verify_thanks_close_and_return(
                 page,
                 return_url_before_submit,
@@ -2942,15 +2944,15 @@ def _run_popup_cycle(page: Page, buttons: list, base_url: str,
 
             if REALLY_SUBMIT:
                 return_url_before_submit = page.url or base_url
-                results.stage("confirmation")
+                attempts = results.start_submit()
                 ok = submit_with_confirmation(
                     page, container, form_type,
-                    timeout_ms=SUBMIT_CONFIRM_TIMEOUT_MS, attempts=2
+                    timeout_ms=SUBMIT_CONFIRM_TIMEOUT_MS, attempts=attempts
                 )
                 if ok:
                     print(f"  [{label}] ✅ Заявка принята ({service_label})")
                     tested_trigger_kinds.add(trigger_kind)
-                    results.event("confirmed", "submit")
+                    results.submit_confirmed(PHONE_TEST_VALUE)
                     thanks_ok, thanks_reason = verify_thanks_close_and_return(
                         page,
                         return_url_before_submit,
@@ -3155,17 +3157,17 @@ def process_inline_connection_form(
 
     if REALLY_SUBMIT:
         return_url_before_submit = page.url or base_url
-        results.stage("confirmation")
+        attempts = results.start_submit()
         ok = submit_with_confirmation(
             page, container, "connection",
-            timeout_ms=SUBMIT_CONFIRM_TIMEOUT_MS, attempts=2
+            timeout_ms=SUBMIT_CONFIRM_TIMEOUT_MS, attempts=attempts
         )
         if not ok:
             reason = "подтверждение отправки inline connection не получено"
             print(f"  [INLINE-CONNECTION] ❌ {reason}")
             return 0, 1, reason, {"connection"}
 
-        results.event("confirmed", "submit")
+        results.submit_confirmed(PHONE_TEST_VALUE)
         thanks_ok, thanks_reason = verify_thanks_close_and_return(
             page,
             return_url_before_submit,
@@ -3219,17 +3221,17 @@ def process_inline_undecided_form(
 
     if REALLY_SUBMIT:
         return_url_before_submit = page.url or base_url
-        results.stage("confirmation")
+        attempts = results.start_submit()
         ok = submit_with_confirmation(
             page, container, "undecided",
-            timeout_ms=SUBMIT_CONFIRM_TIMEOUT_MS, attempts=2
+            timeout_ms=SUBMIT_CONFIRM_TIMEOUT_MS, attempts=attempts
         )
         if not ok:
             reason = "подтверждение отправки inline undecided не получено"
             print(f"  [INLINE-UNDECIDED] ❌ {reason}")
             return 0, 1, reason, {"undecided"}
 
-        results.event("confirmed", "submit")
+        results.submit_confirmed(PHONE_TEST_VALUE)
         thanks_ok, thanks_reason = verify_thanks_close_and_return(
             page,
             return_url_before_submit,
@@ -3354,7 +3356,7 @@ def process_checkaddress_form(
         return 1, 0, None
 
     return_url_before_submit = page.url or base_url
-    attempts = results.start_address_submit()
+    attempts = results.start_submit()
     ok = submit_with_confirmation(
         page,
         container,
@@ -3365,7 +3367,7 @@ def process_checkaddress_form(
     if not ok:
         return 0, 1, "подтверждение отправки не получено"
 
-    results.address_confirmed(PHONE_TEST_VALUE)
+    results.submit_confirmed(PHONE_TEST_VALUE)
     thanks_ok, thanks_reason = verify_thanks_close_and_return(
         page,
         return_url_before_submit,

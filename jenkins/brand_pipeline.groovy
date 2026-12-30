@@ -22,9 +22,9 @@ def runBrand(String fixedScope) {
         "THEME_RETRIES=${params.THEME_RETRIES ?: '1'}"
       ] : []
 
-      def reservePilot = fixedScope in ['rtk', 'beeline', 'mts']
-      def reserveEnv = reservePilot ? ['THANKS_RESERVE_DIR=/var/lib/jenkins/shared/big_land_test_2/reserve-phone'] : []
-      def targetEnv = (trackThemes || reservePilot) ? ['TEST_ENV=prod'] : []
+      def checkReserve = fixedScope in ['rtk', 'beeline', 'mts', 'mts_gpon_ab', 'mts_home_online_ab']
+      def reserveEnv = checkReserve ? ['THANKS_RESERVE_DIR=/var/lib/jenkins/shared/big_land_test_2/reserve-phone'] : []
+      def targetEnv = (trackThemes || checkReserve) ? ['TEST_ENV=prod'] : []
 
       withCredentials([
         string(credentialsId: 'browser_proxy_creds', variable: 'BROWSER_PROXY'),
