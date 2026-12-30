@@ -8,6 +8,26 @@ CF7_SCHEMA = re.compile(r"/wp-json/contact-form-7/v1/contact-forms/[0-9]+/feedba
 CF7_FEEDBACK = re.compile(r"/wp-json/contact-form-7/v1/contact-forms/[0-9]+/feedback/?")
 
 
+def cf7_route(url):
+    """Identify the operation and form, never treating arbitrary AJAX as feedback."""
+    path = url.path.rstrip("/")
+    if CF7_SCHEMA.fullmatch(url.path):
+        return "rest", "schema", path.split("/")[-3]
+    if CF7_FEEDBACK.fullmatch(url.path):
+        return "rest", "feedback", path.split("/")[-2]
+    if url.path != "/wp-admin/admin-ajax.php":
+        return None
+    query = parse_qs(url.query, keep_blank_values=True)
+    if query.get("action") != ["cf7_proxy_submit_transport"]:
+        return None
+    key = query.get("cf7_form_id", [])
+    operation = query.get("cf7_operation", [])
+    if (len(key) != 1 or not re.fullmatch("[0-9]+", key[0])
+            or operation not in (["schema"], ["feedback"])):
+        return None
+    return "ajax", operation[0], key[0]
+
+
 class Guard:
     def __init__(self, context, url):
         self.origin = urlsplit(url)[:2]

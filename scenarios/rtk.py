@@ -5,7 +5,7 @@ urls/brand_scopes/rtk.txt.
 """
 
 import pytest
-from playwright.sync_api import Page, expect
+from playwright.sync_api import Error as PlaywrightError, Page, expect
 import allure
 import os
 import requests
@@ -3189,6 +3189,32 @@ def process_inline_connection_form(
     return 1, 0, None, {"connection"}
 
 
+def _wait_for_undecided(page: Page, base_url: str, timeout_ms: int = 5000):
+    """The return link can change URL before WordPress restores the form."""
+    target = urlsplit(base_url)
+    if target.hostname != "rtk-ru.online":
+        return entries.undecided_form(page)
+
+    def on_landing():
+        current = urlsplit(page.url)
+        return (current[:2] == target[:2]
+                and current.path.rstrip("/") == target.path.rstrip("/"))
+
+    deadline = time.monotonic() + timeout_ms / 1000
+    while on_landing():
+        try:
+            form = entries.undecided_form(page)
+            if form is not None and on_landing():
+                return form
+        except PlaywrightError:
+            if page.is_closed():
+                raise
+        if time.monotonic() >= deadline:
+            break
+        page.wait_for_timeout(150)
+    return None
+
+
 def process_inline_undecided_form(
     page: Page,
     base_url: str,
@@ -3201,7 +3227,7 @@ def process_inline_undecided_form(
     (без popup-триггера).
     """
     print("\n[INLINE-UNDECIDED] Проверка inline-формы undecided")
-    container = entries.undecided_form(page)
+    container = _wait_for_undecided(page, base_url)
     if container is None:
         return 0, 0, None, set()
 

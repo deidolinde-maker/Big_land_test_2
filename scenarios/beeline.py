@@ -26,6 +26,7 @@ from config.url_loader import (
 from config.brand_scope import available_brand_scopes
 from alert_events import queue_alert_event
 from scenarios import beeline_next, wp_routing
+from landing_checks.guard import cf7_route
 from scenarios import form_entries as entries
 from scenarios import form_results as results
 
@@ -2376,6 +2377,81 @@ def find_submit(container, form_type: str):
     return None
 
 
+def _submit_cf7_address(page, button, form_id, timeout_ms):
+    """One click. Observe the current form only, even if its AJAX response arrives late."""
+    origin = urlsplit(page.url)[:2]
+    posts = []
+    finished = set()
+
+    def observe(req):
+        url = urlsplit(req.url)
+        if req.method == "POST" and url[:2] == origin:
+            route = cf7_route(url)
+            if route and route[1:] == ("feedback", form_id):
+                posts.append(req)
+
+    def finish(req):
+        if req in posts:
+            finished.add(req)
+
+    def fail(reason):
+        results.stage(reason)
+        print(f"  [SUBMIT] CF7 checkaddress: {reason}, POST={len(posts)}")
+        return False
+
+    if not entries.address_ready(button, PHONE_TEST_VALUE):
+        return fail("address_not_ready")
+    page.on("request", observe)
+    page.on("requestfinished", finish)
+    page.on("requestfailed", finish)
+    try:
+        button.click(timeout=5000)
+        confirmed = wait_for_success_url(page, timeout_ms=timeout_ms)
+        # The normal deadline can expire while CF7 is still processing the one POST.
+        # Allow this request to finish and redirect, without another click or reload.
+        if not confirmed and len(posts) == 1 and posts[0] not in finished:
+            try:
+                page.wait_for_url(lambda url: urlsplit(url)[:2] == origin and _is_success_url(url),
+                                  wait_until="commit", timeout=5000)
+                confirmed = True
+            except PlaywrightError:
+                pass
+        if confirmed:
+            # The browser can commit navigation just before Playwright dispatches requestfinished.
+            for _ in range(5):
+                if len(posts) != 1 or posts[0] in finished:
+                    break
+                page.wait_for_timeout(50)
+        if len(posts) > 1:
+            return fail("cf7_duplicate_post")
+        if not posts:
+            return fail("cf7_no_post")
+        thanks = confirmed and urlsplit(page.url)[:2] == origin and _is_success_url(page.url)
+        req = posts[0]
+        if req not in finished:
+            return fail("cf7_feedback_timeout")
+        if req.failure:
+            return fail("cf7_network_error")
+        response = req.response()
+        if response is None:
+            return fail("cf7_no_response")
+        if not response.ok:
+            return fail(f"cf7_http_{response.status}")
+        status = _extract_cf7_feedback_status(response)
+        if status in {"mail_failed", "validation_failed", "acceptance_missing", "spam", "aborted"}:
+            return fail("cf7_" + status)
+        # A redirect may discard the response body. Never let it hide a known failure.
+        if thanks:
+            return True
+        if status == "mail_sent":
+            return fail("cf7_sent_without_thanks")
+        return fail("cf7_unknown_feedback")
+    finally:
+        page.remove_listener("request", observe)
+        page.remove_listener("requestfinished", finish)
+        page.remove_listener("requestfailed", finish)
+
+
 def submit_with_confirmation(
     page: Page,
     container,
@@ -2398,6 +2474,14 @@ def submit_with_confirmation(
     if validation_errors:
         print("  [SUBMIT] ❌ Validation error before submit: " + " | ".join(validation_errors))
         return False
+
+    if (form_type == "checkaddress" and urlsplit(page.url).hostname == "beeline-ru.online"
+            and not beeline_next.active(page)):
+        form_id = last_submit.evaluate(
+            """button => button.form?.querySelector('input[name="_wpcf7"]')?.value || ''"""
+        )
+        if re.fullmatch(r"[0-9]+", form_id):
+            return _submit_cf7_address(page, last_submit, form_id, timeout_ms)
 
     cf7_seen_statuses: list[str] = []
 

@@ -28,6 +28,111 @@ def legacy(kind):
     </form>"""
 
 
+def test_rtk_late_undecided_after_return(page, monkeypatch):
+    from scenarios import rtk
+    url = "https://rtk-ru.online/"
+    page.route(url, lambda r: r.fulfill(content_type="text/html", body=legacy("checkaddress")))
+    page.goto(url)
+    page.evaluate("html => { setTimeout(() => document.body.insertAdjacentHTML('beforeend', html), 250) }",
+                  legacy("undecided"))
+    fill = Mock(return_value=True)
+    monkeypatch.setattr(rtk, "fill_form", fill)
+    monkeypatch.setattr(rtk, "REALLY_SUBMIT", False)
+    assert rtk.process_inline_undecided_form(page, url)[:2] == (1, 0)
+    fill.assert_called_once()
+    assert fill.call_args.args[1].locator(".undecided_address_button_send").count() == 1
+    assert rtk._wait_for_undecided(page, url + "rf", timeout_ms=0) is None
+    page.evaluate("html => document.body.insertAdjacentHTML('beforeend', html)", legacy("undecided"))
+    assert rtk._wait_for_undecided(page, url, timeout_ms=0) is None
+
+
+@pytest.mark.parametrize("transport,status,redirect,expected", [
+    ("ajax", "mail_sent", True, None),
+    ("rest", "mail_sent", True, None),
+    ("ajax", "mail_sent", False, "cf7_sent_without_thanks"),
+    ("ajax", "validation_failed", False, "cf7_validation_failed"),
+    ("ajax", "validation_failed", True, "cf7_validation_failed"),
+    ("ajax", "failure", False, "cf7_http_503"),
+    ("ajax", "failure", True, "cf7_http_503"),
+    ("ajax", "private arbitrary message", False, "cf7_unknown_feedback"),
+    ("other", "mail_sent", True, "cf7_no_post"),
+    ("schema", "mail_sent", False, "cf7_no_post"),
+    ("foreign", "mail_sent", False, "cf7_no_post"),
+    ("duplicate", "mail_sent", True, "cf7_duplicate_post"),
+])
+def test_beeline_cf7_confirmation(page, monkeypatch, transport, status, redirect, expected):
+    from scenarios import beeline
+    url = "https://beeline-ru.online/"
+    ajax = "/wp-admin/admin-ajax.php?action=cf7_proxy_submit_transport&cf7_form_id=430&cf7_operation=feedback"
+    endpoint = {
+        "other": ajax.replace("430", "431"), "foreign": "https://other.test" + ajax,
+        "schema": ajax.replace("feedback", "schema"),
+        "rest": "/wp-json/contact-form-7/v1/contact-forms/430/feedback",
+    }.get(transport, ajax)
+    posts = []
+    def handle(route):
+        if route.request.method == "POST":
+            posts.append(route.request.url)
+            route.fulfill(status=503 if status == "failure" else 200, json={"data": {"status": status}},
+                          headers={"Access-Control-Allow-Origin": "*"})
+        else:
+            route.fulfill(content_type="text/html", body=legacy("checkaddress"))
+    page.route("**/*", handle)
+    page.goto(url)
+    page.locator("input[type=tel]").fill(beeline.PHONE_TEST_VALUE)
+    page.evaluate("""({endpoint,redirect,duplicate}) => {
+        const form = document.querySelector('form');
+        form.insertAdjacentHTML('afterbegin','<input name="_wpcf7" type=hidden value=430>');
+        window.clicks = 0;
+        form.onsubmit = async e => {
+            e.preventDefault();
+            window.clicks++;
+            await fetch(endpoint,{method:'POST'});
+            if (duplicate) await fetch(endpoint,{method:'POST'});
+            if (redirect) history.pushState({},'','/thanks');
+        };
+    }""", dict(endpoint=endpoint, redirect=redirect, duplicate=transport == "duplicate"))
+    monkeypatch.setattr(beeline, "SUBMIT_CONFIRM_GRACE_MS", 0)
+    stage = Mock()
+    monkeypatch.setattr(beeline.results, "stage", stage)
+    assert beeline.submit_with_confirmation(page, page.locator("form"), "checkaddress",
+                                            timeout_ms=550, attempts=2) is (expected is None)
+    assert page.evaluate("window.clicks") == 1
+    assert len(posts) == (2 if transport == "duplicate" else 1)
+    if expected:
+        stage.assert_called_once_with(expected)
+    else:
+        stage.assert_not_called()
+
+
+def test_beeline_cf7_late_response_no_second_click(page, monkeypatch):
+    from scenarios import beeline
+    posts = []
+    def handle(route):
+        if route.request.method == "POST":
+            posts.append(route)
+        else:
+            route.fulfill(content_type="text/html", body=legacy("checkaddress"))
+    page.route("**/*", handle)
+    page.goto("https://beeline-ru.online/")
+    page.locator("input[type=tel]").fill(beeline.PHONE_TEST_VALUE)
+    page.evaluate("""() => {
+        document.querySelector('form').onsubmit = async event => {
+            event.preventDefault();
+            await fetch('/wp-json/contact-form-7/v1/contact-forms/430/feedback', {method:'POST'});
+            history.pushState({}, '', '/thanks');
+        };
+    }""")
+    def at_deadline(page, timeout_ms):
+        page.wait_for_timeout(120)
+        assert len(posts) == 1
+        posts[0].fulfill(json={"status": "mail_sent"})
+        return False
+    monkeypatch.setattr(beeline, "wait_for_success_url", at_deadline)
+    assert beeline._submit_cf7_address(page, page.locator("button"), "430", 100)
+    assert len(posts) == 1 and page.url.endswith("/thanks")
+
+
 @pytest.mark.parametrize("brand", available_brand_scopes())
 def test_card_priority_and_mobile_exclusion(page, brand):
     driver = importlib.import_module("scenarios." + brand)

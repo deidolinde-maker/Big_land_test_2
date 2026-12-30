@@ -1,8 +1,8 @@
 """Passive browser observation for registered negative cases."""
 import re
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import urlsplit
 
-from landing_checks.guard import CF7_FEEDBACK, CF7_SCHEMA, CREATE
+from landing_checks.guard import CREATE, cf7_route
 from landing_checks.runtime import Incomplete
 from scenarios.beeline import PHONE_TEST_VALUE
 
@@ -13,26 +13,6 @@ def test_number(case):
     if case not in eligible or not re.fullmatch(r"[0-9]{10}", PHONE_TEST_VALUE):
         raise Incomplete("Допустимы только зарегистрированные негативные сценарии")
     return PHONE_TEST_VALUE[:-1] if case.action == "partial" else PHONE_TEST_VALUE
-
-
-def cf7_route(url):
-    """Identify the operation and form, never treating arbitrary AJAX as feedback."""
-    path = url.path.rstrip("/")
-    if CF7_SCHEMA.fullmatch(url.path):
-        return "rest", "schema", path.split("/")[-3]
-    if CF7_FEEDBACK.fullmatch(url.path):
-        return "rest", "feedback", path.split("/")[-2]
-    if url.path != "/wp-admin/admin-ajax.php":
-        return None
-    query = parse_qs(url.query, keep_blank_values=True)
-    if query.get("action") != ["cf7_proxy_submit_transport"]:
-        return None
-    key = query.get("cf7_form_id", [])
-    operation = query.get("cf7_operation", [])
-    if (len(key) != 1 or not re.fullmatch("[0-9]+", key[0])
-            or operation not in (["schema"], ["feedback"])):
-        return None
-    return "ajax", operation[0], key[0]
 
 
 class Observation:
