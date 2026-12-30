@@ -10,6 +10,8 @@ from scenarios import form_results, theme_coverage as daily, theme_session as se
 from scenarios.theme_coverage import BEELINE, GPON, HOME
 
 DAY = "2026-12-25"
+ORDER_UUID = "ffeeddcc-bbaa-4100-8000-000000000001"
+OTHER_UUID = "ffeeddcc-bbaa-4100-8000-000000000002"
 
 
 def event(version="legacy", form="checkaddress", service=None, status="confirmed", **extra):
@@ -215,6 +217,57 @@ def test_unlinked_or_incomplete_response(posts, finished, body, http):
         req.response.assert_not_called()
 
 
+def capture_order(listener, form, body, *, redirect=False):
+    listener.start((form, None))
+    request = Mock(method="POST", url=f"https://{listener.host}/api/orders")
+    response = request.response.return_value = Mock(status=201, ok=True, request=request)
+    response.json.return_value = body
+    listener._request(request)
+    if redirect:
+        listener._response(response)
+        response.json.side_effect = AssertionError("Body unavailable after navigation")
+    listener._finished(request)
+    return listener.finish()
+
+
+@pytest.mark.parametrize("body,reason", [
+    ({"success": False, "beelineUuid": ORDER_UUID, "order_id": 12}, "unsuccessful"),
+    ({"beelineUuid": ORDER_UUID}, "success_not_confirmed"),
+    ({"success": "true", "beelineUuid": ORDER_UUID}, "success_not_confirmed"),
+    ({"success": True, "uuid": ORDER_UUID}, "missing_identifier"),
+    ({"success": True, "beelineUuid": None}, "invalid_beeline_uuid"),
+    ({"success": True, "beelineUuid": "not-a-uuid"}, "invalid_beeline_uuid"),
+    ({"success": True, "beelineUuid": "0" * 32}, "invalid_beeline_uuid"),
+    ([], "invalid_body"),
+])
+def test_beeline_unconfirmed_order(body, reason):
+    result = capture_order(form_results.OrderResponse(Mock()), "connection", body)
+    assert result == dict(posts=1, http=201, linked=False, reason=reason)
+
+
+@pytest.mark.parametrize("host,form", [
+    ("online-beeline.ru", "connection"),
+    ("mts-home-gpon.ru", "checkaddress"),
+    ("beeline-internet.online", "undecided"),
+])
+def test_beeline_uuid_is_scoped(host, form):
+    listener = form_results.OrderResponse(Mock(), host)
+    result = capture_order(listener, form, {"success": True, "beelineUuid": ORDER_UUID})
+    assert not result["linked"]
+
+
+def test_beeline_order_survives_redirect_but_cannot_confirm_two_forms():
+    listener = form_results.OrderResponse(Mock())
+    body = dict(success=True, beelineUuid=ORDER_UUID, order_id=42)
+    assert capture_order(listener, "checkaddress", body, redirect=True)["linked"]
+    for duplicate in [dict(success=True, beelineUuid=ORDER_UUID.upper().replace("-", "")),
+                      dict(order_id="42")]:
+        result = capture_order(listener, "connection", duplicate)
+        assert not result["linked"] and result["reason"] == "duplicate_identifier"
+    fresh = capture_order(listener, "connection", dict(success=True, beelineUuid=OTHER_UUID))
+    assert fresh == dict(posts=1, http=201, linked=True, source="beelineUuid")
+
+
 def test_probe_blocks_post_and_does_not_run_a_form(browser, tmp_path):
     context = browser.new_context(service_workers="block", record_video_dir=str(tmp_path))
     seen = []
@@ -234,19 +287,27 @@ def test_probe_blocks_post_and_does_not_run_a_form(browser, tmp_path):
         context.close()
 
 
-@pytest.mark.parametrize("skip", [False, True])
-def test_brand_beeline_detect_and_capture(browser, monkeypatch, tmp_path, skip):
+@pytest.mark.parametrize("skip,duplicate", [(False, False), (False, True), (True, False)])
+def test_brand_beeline_detect_and_capture(browser, monkeypatch, tmp_path, skip, duplicate):
     from scenarios import beeline
     monkeypatch.setenv("THEME_DIR", str(tmp_path))
     monkeypatch.setenv("TEST_ENV", "prod")
     monkeypatch.setenv("BUILD_NUMBER", "9")
     monkeypatch.setenv("THEME_RETRIES", "0")
     monkeypatch.setattr(beeline, "REALLY_SUBMIT", True)
-    ctx = session.choose_context(browser, {}, BEELINE, None)
+    ctx = session.choose_context(browser, {"offline": True}, BEELINE, None)
     page = ctx.new_page()
-    page.route("**/*", lambda route: route.fulfill(json={"order_id": 123}) if route.request.method == "POST"
-               else route.fulfill(content_type="text/html", body="<body>fixture</body>"))
     url = daily.ROOTS[BEELINE]
+    posts = []
+
+    def intercept(route):
+        if route.request.method == "POST":
+            posts.append(route.request.url)
+            uuid = ORDER_UUID if len(posts) == 1 or duplicate else OTHER_UUID
+            return route.fulfill(status=201, json={"success": True, "beelineUuid": uuid})
+        return route.fulfill(content_type="text/html", body="<body>fixture</body>")
+
+    ctx.route("**/*", intercept)
     cfg = build_site_configs_from_brand_scope(scope=BEELINE)[url]
 
     def detect(page, base_url, brand_run):
@@ -281,10 +342,19 @@ def test_brand_beeline_detect_and_capture(browser, monkeypatch, tmp_path, skip):
         record_file, = tmp_path.rglob("*.json")
         data = json.loads(record_file.read_text("utf-8"))
         summary = daily.summarize([data], data["day"], "prod")
+        assert posts == ([] if skip else [url + "api/orders"] * 2)
         if skip:
             assert summary["unknown"][0]["status"] == "incomplete"
         else:
-            assert summary["confirmed"] == 2 and not summary["beeline_pending"]
+            assert summary["confirmed"] == 2
+            assert summary["beeline_pending"] == (["connection"] if duplicate else [])
+            linked = {e["form"]: e["order_response"] for e in data["attempts"] if "order_response" in e}
+            assert set(linked) == {"checkaddress", "connection"}
+            confirmed = dict(posts=1, http=201, linked=True, source="beelineUuid")
+            repeated = dict(posts=1, http=201, linked=False, reason="duplicate_identifier")
+            assert linked["checkaddress"] == confirmed
+            assert linked["connection"] == (repeated if duplicate else confirmed)
+            assert all(uuid not in json.dumps([data, summary]) for uuid in (ORDER_UUID, OTHER_UUID))
     finally:
         ctx.close()
 

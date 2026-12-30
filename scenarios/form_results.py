@@ -7,6 +7,7 @@ import re
 from collections import Counter
 from contextvars import ContextVar
 from urllib.parse import urlsplit
+from uuid import UUID
 
 import allure
 import pytest
@@ -41,6 +42,7 @@ class OrderResponse:
         self.page = page
         self.requests = []
         self.sent = set()
+        self._seen = set()
         self.finished = set()
         self.armed = False
         page.on("request", self._request)
@@ -54,6 +56,38 @@ class OrderResponse:
                 self.requests.append(request)
                 self.sent.add(self.key)
 
+    @staticmethod
+    def _beeline_uuid(raw):
+        if not isinstance(raw, str) or len(raw) not in (32, 36):
+            return None
+        try:
+            value = UUID(raw)
+        except ValueError:
+            return None
+        if value.int and raw.lower() in (str(value), value.hex):
+            return value.hex
+        return None
+
+    def _identifiers(self, body):
+        """Return local correlation keys and a safe diagnostic, never the response payload."""
+        if not isinstance(body, dict):
+            return set(), "invalid_body"
+        if body.get("success") is False:
+            return set(), "unsuccessful"
+        keys = set()
+        order = str(body.get("order_id", ""))
+        if re.fullmatch(r"[1-9]\d{0,19}", order):
+            keys.add(("order_id", order))
+        reason = "missing_identifier"
+        if self._beeline_form and "beelineUuid" in body:
+            if body.get("success") is not True:
+                reason = "success_not_confirmed"
+            elif uuid := self._beeline_uuid(body["beelineUuid"]):
+                keys.add(("beelineUuid", uuid))
+            else:
+                reason = "invalid_beeline_uuid"
+        return keys, None if keys else reason
+
     def _response(self, response):
         request = response.request
         if self.armed and request in self.requests:
@@ -62,8 +96,8 @@ class OrderResponse:
             try:
                 if response and response.ok:
                     body = response.json()
-                    if isinstance(body, dict) and request in self.requests:
-                        self.body = {key: body.get(key) for key in ("success", "order_id")}
+                    if self.armed and request in self.requests:
+                        self._receipt = self._identifiers(body)
             except (Error, ValueError):
                 pass
 
@@ -73,7 +107,9 @@ class OrderResponse:
 
     def start(self, key):
         self.key = key
-        self.body = None
+        self._beeline_form = (self.host == urlsplit(coverage.ROOTS[coverage.BEELINE]).hostname
+                              and key[0] in ("checkaddress", "connection"))
+        self._receipt = None
         self.requests.clear()
         self.finished.clear()
         self.armed = True
@@ -90,21 +126,30 @@ class OrderResponse:
             pass
         self.armed = False
         data = {"posts": len(self.requests), "linked": False}
-        if len(self.requests) == 1 and self.requests[0] in self.finished:
-            try:
-                response = self.requests[0].response()
-                if response:
-                    data["http"] = response.status
-                    if response.ok:
-                        body = self.body if self.body is not None else response.json()
-                        data["linked"] = (
-                            isinstance(body, dict) and body.get("success") is not False
-                            and bool(re.fullmatch(r"[1-9]\d{0,19}", str(body.get("order_id", ""))))
-                        )
-            except (Error, ValueError):
-                # A redirect can discard the body. Keep the UI result and leave CL-013 open.
-                pass
-        return data
+        if len(self.requests) != 1:
+            return dict(data, reason="multiple_posts" if self.requests else "no_post")
+        request = self.requests[0]
+        if request not in self.finished:
+            return dict(data, reason="unfinished")
+        try:
+            response = request.response()
+            if not response:
+                return dict(data, reason="response_unavailable")
+            data["http"] = response.status
+            if not response.ok:
+                return dict(data, reason="http_error")
+            keys, reason = self._receipt or self._identifiers(response.json())
+        except (Error, ValueError):
+            return dict(data, reason="response_unavailable")
+        if not keys:
+            return dict(data, reason=reason)
+        if self._beeline_form:
+            if self._seen.intersection(keys):
+                return dict(data, reason="duplicate_identifier")
+            self._seen.update(keys)
+            if all(kind == "beelineUuid" for kind, _ in keys):
+                data["source"] = "beelineUuid"
+        return dict(data, linked=True)
 
     def close(self):
         self.page.remove_listener("request", self._request)
