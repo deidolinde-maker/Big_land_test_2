@@ -64,23 +64,10 @@ THANKS = """
 const info=JSON.parse(sessionStorage.getItem('rtk-result'));
 const [main, reserve]=document.querySelectorAll('input');
 main.value=info.phones.original;
-const action=document.querySelector('button');
-action.onclick=async()=>{
-  if(reserve.readOnly){reserve.readOnly=false;action.innerText='Сохранить';return}
-  const payload={uuid:info.phones.uuid,phone:reserve.value,type:'reserve'};
-  if(window.mode==='swap')payload.type='primary';
-  const send=()=>fetch('/api/orders/phone-change',{method:'POST',body:JSON.stringify(payload)});
-  const reply=send();
-  if(window.mode==='duplicate')send().catch(()=>{});
-  const status=(await reply).status;
-  if(status===503)setTimeout(()=>send().catch(()=>{}),150);
-  if(status!==204)return;
-  info.phones.reserve.push(reserve.value);
-  sessionStorage.setItem('rtk-result',JSON.stringify(info));
-  if(window.mode==='overwrite')main.value=reserve.value;
-  reserve.readOnly=true;
-  document.querySelector('label').dataset.saved='true';
-}
+document.querySelector('button').onclick=()=>{
+  window.changed=true;
+  fetch('/api/orders/phone-change',{method:'POST'}).catch(()=>{});
+};
 </script>
 """
 
@@ -110,8 +97,6 @@ def landing(browser, monkeypatch, tmp_path):
         sent.append(q.url)
         if q.url == nxt.ORDER:
             return r.fulfill(json=dict(success=True, rtkUuid=f"local-id-{sent.count(nxt.ORDER)}", rtkFirst=True))
-        if q.url == nxt.CHANGE:
-            return r.fulfill(status=503 if getattr(page, "_simulate_503", False) else 204)
         return r.abort()
 
     monkeypatch.setattr(allure, "attach", record)
@@ -129,41 +114,25 @@ def test_sender_keeps_existing_form_count(landing, suffix):
     assert report["status"] == "passed"
     assert [(e["form"], e["version"]) for e in report["attempts"]] == [
         ("checkaddress", "Next"), ("connection", "Next")]
-    assert sent == [nxt.ORDER, nxt.CHANGE, nxt.ORDER, nxt.CHANGE]
-    assert report["reserve_phone"] == dict(status="passed", step="readback", http=204, posts=1)
-    assert [event["reserve_phone"]["posts"] for event in report["attempts"]] == [1, 1]
+    assert sent == [nxt.ORDER, nxt.ORDER]
+    skipped = {"status": "skipped", "reason": "next_reserve_not_supported"}
+    assert report["reserve_phone"] == skipped
+    assert [event["reserve_phone"] for event in report["attempts"]] == [skipped, skipped]
     assert all(x not in json.dumps(report) for x in ("local-id", phones.RESERVE_PHONE, rtk.PHONE_TEST_VALUE))
 
 
-@pytest.mark.parametrize("mode,expected,count", [
-    ("not_first", "not_first_application", 0), ("foreign", "unconfirmed_application", 0),
-    ("prior", "reserve_history_mismatch", 0), ("unsent", "reserve_history_mismatch", 0),
-    ("swap", "unexpected_update", 0), ("duplicate", "unexpected_update", 1),
-    ("overwrite", "saved_pair_mismatch", 1), ("missing", "missing_rtk_receipt", 0),
-    ("retry", "update_rejected", 1),
-])
-def test_reserve_bound_to_one_order(landing, mode, expected, count):
+def test_rtk_next_skips_even_with_visible_reserve(landing, tmp_path):
     page, sent, _ = landing
     page.goto(nxt.ROOT)
     nxt.detect(page)
-    page._rtk_receipt = None if mode == "missing" else ("local-id", mode != "not_first")
-    state = dict(uuid="another" if mode == "foreign" else "local-id",
-                 original="+7"+rtk.PHONE_TEST_VALUE, primary=[], reserve=[])
-    if mode == "prior":
-        state["reserve"].append("+7"+phones.RESERVE_PHONE)
-    if mode == "unsent":
-        state["unsent"] = {"type": "reserve"}
-    page.evaluate("p=>sessionStorage.setItem('rtk-result',JSON.stringify({kind:'flat',phones:p}))", state)
+    page.evaluate("""() => sessionStorage.setItem('rtk-result',
+      JSON.stringify({kind:'flat',phones:{original:'+71111111111',reserve:[]}}))""")
     page.goto(nxt.THANKS)
-    page._simulate_503 = mode == "retry"
-    page.evaluate("mode=>window.mode=mode", mode)
     result = phones.check(page, "rtk", rtk.PHONE_TEST_VALUE, 1)
-    if mode == "retry":
-        page.wait_for_timeout(350)
-        assert result["http"] == 503
-        assert phones.check(page, "rtk", rtk.PHONE_TEST_VALUE, 1)["reason"] == "previous_update_unconfirmed"
-    assert result["status"] == ("skipped" if mode == "not_first" else "failed")
-    assert result["reason"] == expected and sent == [nxt.CHANGE]*count
+    assert result == {"status": "skipped", "reason": "next_reserve_not_supported"}
+    assert not page.evaluate("window.changed")
+    assert not page.get_by_test_id("rtk-phone-reserve").locator("input").input_value()
+    assert not sent and not list(tmp_path.rglob("*.json"))
 
 
 def test_wordpress_uses_original_selectors_and_mixed_session_stops(landing):
@@ -175,18 +144,6 @@ def test_wordpress_uses_original_selectors_and_mixed_session_stops(landing):
     page.set_content(HOME)
     with pytest.raises(RuntimeError, match="версия"):
         nxt.detect(page)
-    assert not sent
-
-
-def test_same_receipt_does_not_trigger_a_second_update(landing):
-    page, sent, _ = landing
-    page.goto(nxt.ROOT)
-    nxt.detect(page)
-    page._rtk_receipt = ("local-id", True)
-    page.goto(nxt.THANKS)
-    marker, _ = phones.claim("rtk", "local-id")
-    marker.write_text('{"status":"passed"}', encoding="utf-8")
-    assert phones.check(page, "rtk", rtk.PHONE_TEST_VALUE, 1)["reason"] == "application_already_checked"
     assert not sent
 
 

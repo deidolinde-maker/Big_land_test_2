@@ -63,7 +63,7 @@ class OrderResponse:
                 if response and response.ok:
                     body = response.json()
                     if isinstance(body, dict) and request in self.requests:
-                        self.body = {key: body.get(key) for key in ("success", "beelineUuid", "mtsThanksReceipt", "order_id")}
+                        self.body = {key: body.get(key) for key in ("success", "order_id")}
             except (Error, ValueError):
                 pass
 
@@ -73,7 +73,6 @@ class OrderResponse:
 
     def start(self, key):
         self.key = key
-        self.receipt = None
         self.body = None
         self.requests.clear()
         self.finished.clear()
@@ -98,12 +97,6 @@ class OrderResponse:
                     data["http"] = response.status
                     if response.ok:
                         body = self.body if self.body is not None else response.json()
-                        if isinstance(body, dict) and body.get("success") is not False:
-                            # Kept in memory for the current form only, never in Allure.
-                            if self.host == "mts-home-gpon.ru":
-                                self.receipt = (body.get("mtsThanksReceipt"), self.requests[0])
-                            elif body.get("success") is True:
-                                self.receipt = (body.get("beelineUuid"), self.requests[0])
                         data["linked"] = (
                             isinstance(body, dict) and body.get("success") is not False
                             and bool(re.fullmatch(r"[1-9]\d{0,19}", str(body.get("order_id", ""))))
@@ -133,6 +126,9 @@ class FormResults:
         }
         self.scope = driver.SCOPE
         self.reserve_started = None
+        self.reserve_skip = None
+        self.history = None
+        self.observe_history = False
         self.reserve_enabled = self.submit and thanks_phone.selected(self.scope, cfg)
         self.tracked = coverage.target(self.scope, self.info["url"]) and cfg.get("_brand_scope") == self.scope
         self.order = None
@@ -215,9 +211,9 @@ class FormResults:
 
     def attach(self, status):
         data = dict(self.info, status=status, errors=self.summary(), attempts=self.events)
+        if self.order:
+            self.order.close()
         if self.tracked:
-            if self.order:
-                self.order.close()
             version, source = theme_session.bind(self.page, self.scope)
             if source == "conflict":
                 for event in self.events:
@@ -265,8 +261,19 @@ def start_submit():
     if not run or not run.reserve_enabled:
         return 2
     run.reserve_started = None
+    run.reserve_skip = None
     if (run.form in thanks_phone.HOME_FORMS
             and run.service in (None, "", "В квартиру", "В частный дом")):
+        # Keep one primary attempt on Next too. Only the reserve step is out of scope.
+        if thanks_phone.is_next(run.page):
+            run.reserve_skip = thanks_phone.next_skip()
+            run.info.setdefault("reserve_phone", run.reserve_skip)
+            return 1
+        if run.observe_history:
+            if run.history is None:
+                run.history = thanks_phone.HistoryWatch(run.page, run.scope, run.info["url"])
+            else:
+                run.history.reset()
         run.reserve_started = run.page.evaluate("Date.now()")
         run.info.setdefault("reserve_phone", {"status": "incomplete", "reason": "no_confirmation"})
         return 1
@@ -276,13 +283,14 @@ def start_submit():
 def submit_confirmed(test_phone, *, mts_places=None):
     event("confirmed", "submit")
     run = _current.get()
-    if run is None or run.reserve_started is None:
+    if run is None or (run.reserve_started is None and run.reserve_skip is None):
         return
     started, run.reserve_started = run.reserve_started, None
-    result = thanks_phone.check(run.page, run.scope, test_phone, started,
-                                url=run.info["url"], service=run.service,
-                                receipt=run.order.receipt if run.order else None,
-                                mts_places=mts_places)
+    result, run.reserve_skip = run.reserve_skip, None
+    if result is None:
+        result = thanks_phone.check(run.page, run.scope, test_phone, started,
+                                    url=run.info["url"], service=run.service,
+                                    mts_places=mts_places, history=run.history)
     run.events[-1]["reserve_phone"] = result
     # Keep the old summary for consumers, with failures taking priority.
     priority = {"failed": 3, "incomplete": 2, "passed": 1, "skipped": 0}
@@ -418,6 +426,7 @@ def run_brand_forms(driver, page, cfg, effective_forms=None, detect=None):
     try:
         if detect:
             detect(page, cfg["base_url"], brand_run=True)
+        run.observe_history = run.reserve_enabled
         _execute(driver, run, cfg, effective_forms)
         status = "passed" if run.submit else "prepared"
     except pytest.skip.Exception as exc:
@@ -433,4 +442,6 @@ def run_brand_forms(driver, page, cfg, effective_forms=None, detect=None):
         raise
     finally:
         _current.reset(token)
+        if run.history is not None:
+            run.history.close()
         run.attach(status)

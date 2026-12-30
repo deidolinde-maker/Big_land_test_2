@@ -74,6 +74,11 @@ SETUP = """({scope,primary,id,mode}) => {
         input.hidden=save.hidden=true; display.hidden=false; display.textContent=phone;
     };
     if (mode==='history_absent') return;
+    if (mode==='history_abort') return load(id).catch(() => {});
+    if (mode==='history_stalled' || mode==='history_html') {
+        load(id).catch(() => {});
+        return;
+    }
     if (mode==='history_foreign') return load('another');
     if (mode==='history_delayed' || mode==='history_prior') {
         setTimeout(() => load(id), 250);
@@ -96,7 +101,20 @@ def local(browser, tmp_path, monkeypatch):
             if r.request.resource_type == "document":
                 return r.fulfill(content_type="text/html", body=HTML)
             if r.request.method == "GET" and "/thanks-phone/state?" in r.request.url:
-                return r.fulfill(status=503 if mode == "history_error" else 200, json={})
+                if mode == "history_abort":
+                    return r.abort()
+                if mode == "history_stalled":
+                    return
+                if mode == "history_html":
+                    return r.fulfill(content_type="text/html", body="<html>proxy</html>")
+                if mode == "history_wrong_body":
+                    return r.fulfill(json={"state": {"application_id": "another"}})
+                state = dict(application_id=application, original_phone="7"+PRIMARY, events=[])
+                if mode == "history_wrong_primary":
+                    state["original_phone"] = "7"+OTHER
+                if mode == "history_server_prior":
+                    state["events"].append({"kind": "reserve"})
+                return r.fulfill(status=503 if mode == "history_error" else 200, json={"state": state})
             if r.request.method != "POST":
                 return r.abort()
             requests.append(r.request.url)
@@ -150,6 +168,58 @@ def test_unconfirmed_or_changed_history_prevents_save(local, mode, reason):
     assert result == {"status": "failed", "step": "history", "reason": reason}
     assert not requests and not page.evaluate("window.earlyInput")
     assert page.locator("[data-phone-row=reserve] input").input_value() == ""
+
+
+@pytest.mark.parametrize("mode,reason", [
+    ("cleared", None),
+    ("history_delayed", None),
+    ("history_error", "history_request_failed"),
+    ("history_abort", "history_request_failed"),
+    ("history_stalled", "history_response_timeout"),
+    ("history_html", "history_invalid_response"),
+    ("history_wrong_body", "history_application_mismatch"),
+    ("history_wrong_primary", "primary_changed"),
+    ("history_server_prior", "not_fresh_linked_application"),
+    ("history_foreign", "history_timeout"),
+    ("history_absent", "history_timeout"),
+    ("history_prior", "not_fresh_linked_application"),
+])
+def test_moscow_history_observed_from_submit(local, monkeypatch, mode, reason):
+    """The first GET can finish and leave Resource Timing before the sender returns."""
+    from scenarios import mts
+
+    monkeypatch.setattr(phones, "HISTORY_RESPONSE_TIMEOUT", 700)
+    url = "https://moskva.mts-home.online/"
+    page, posts = local("mts", "history_absent", url=url)
+    reads = []
+    page.on("request", lambda r: reads.append(r) if "/thanks-phone/state?" in r.url else None)
+    cfg = dict(base_url=url, _brand_scope="mts")
+    observed = []
+
+    def execute(driver, run, cfg, effective_forms):
+        run.begin("checkaddress", "inline")
+        assert form_results.start_submit() == 1
+        local("mts", mode, url=url + "thanks")
+        page.evaluate("""() => {
+            const k = 'mts_thanks_phone_seed_v1';
+            const seed = JSON.parse(localStorage.getItem(k));
+            localStorage.setItem(k, JSON.stringify({...seed, ts:Date.now()}));
+            performance.clearResourceTimings();
+        }""")
+        form_results.submit_confirmed(PRIMARY)
+        observed.append(run.events[-1]["reserve_phone"])
+
+    monkeypatch.setattr(form_results, "_execute", execute)
+    form_results.run_brand_forms(mts, page, cfg)
+    assert len(reads) == (0 if mode == "history_absent" else 1)
+    assert not page.evaluate("window.earlyInput")
+    if reason:
+        assert observed == [dict(status="failed", step="history", reason=reason)]
+        assert not posts
+        assert not page.locator("[data-phone-row=reserve] input").input_value()
+    else:
+        assert observed == [dict(status="passed", step="readback", http=200, posts=1)]
+        assert posts == [url + "wp-json/mts/v1/thanks-phone/accept"]
 
 
 @pytest.mark.parametrize("mode,count", [

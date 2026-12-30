@@ -8,7 +8,6 @@ from scenarios import form_entries as entries
 ROOT = "https://rtk-home.ru/"
 THANKS = ROOT + "tilda/form1/submitted"
 ORDER = ROOT + "api/orders"
-CHANGE = ORDER + "/phone-change"
 HOME = 'form[data-testid="rtk-home-first-form"]'
 DIALOG = 'dialog[data-testid="rtk-dialog-tariff"]'
 TARIFF = DIALOG + ' form[data-testid="rtk-popup-tariff"]'
@@ -90,7 +89,6 @@ def submit(page, button, form_type, primary, timeout):
         return False
     sent = []
     blocked = []
-    page._rtk_receipt = None
 
     def guard(route):
         req = route.request
@@ -124,7 +122,6 @@ def submit(page, button, form_type, primary, timeout):
         page.get_by_test_id("rtk-thanks-result").wait_for(timeout=8000)
         if blocked:
             return False
-        page._rtk_receipt = (body.get("rtkUuid"), body.get("rtkFirst"))
         return True
     except (Error, ValueError, AttributeError):
         return False
