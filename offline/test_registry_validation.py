@@ -64,3 +64,19 @@ def test_registry_form(browser, monkeypatch, scope, version, field):
     assert data["form_result"] == ("invalid" if sent else "no_submit")
     if field != "phone":
         assert data["suggestions"] == 0 and data["lookup_status"] == 200
+
+
+def test_mts_next_banners_do_not_submit_form(page):
+    from validation.registry import dismiss_overlays
+
+    page.set_content("""<form onsubmit="window.sent=true;return false">
+        <input data-testid=mts-address-street-input>
+        <button data-testid=mts-city-selector-accept>Да</button></form>""")
+    with pytest.raises(Incomplete):
+        dismiss_overlays(page)
+    assert not page.evaluate("window.sent")
+    page.set_content("""<form><input data-testid=mts-address-street-input></form>
+        <button data-testid=cookie-ok-button onclick="this.hidden=true">Принять</button>
+        <button data-testid=mts-city-selector-accept onclick="this.hidden=true">Москва</button>""")
+    dismiss_overlays(page)
+    assert not page.locator("button:visible").count()

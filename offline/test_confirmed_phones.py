@@ -34,7 +34,7 @@ def test_both_variants_are_allowed_before_page_is_read(url):
 
 
 @pytest.mark.parametrize("url", sorted(RTK_LAYOUT))
-def test_rtk_uses_only_a_for_html(url):
+def test_rtk_wordpress_uses_only_a_for_html(url):
     assert url in CASES
     home = "rtk-home.ru" in url
     directory = source("rtk-home.ru", " - 2") if home else source("rtk-ru.online")
@@ -150,3 +150,40 @@ def test_hidden_header_keeps_layout_evidence(check):
 def test_lost_footer_is_reported(check):
     data, report = check(RTK, anchor(PHONE) + anchor(PHONE, "footer"), anchor(PHONE), fail=True)
     assert data["missing_blocks"] == ["footer"] and "нет видимой ссылки" in report
+
+
+def test_rtk_next_tracking_uses_connection_links_only(check):
+    def markup(number):
+        contact = (f'<a data-testid="rtk-phone-connect" href="tel:{number}">'
+                   f'Подключение <span data-testid="rtk-connect-number">{number}</span></a>')
+        support = f'<a data-testid="rtk-phone-support" href="tel:{INVALID_PHONE}">Поддержка</a>'
+        return (f'<div data-testid="rtk-root"><header>{contact}{support}</header>'
+                f'<footer>{support}{contact}</footer></div>')
+
+    data, _ = check(RTK, markup(INVALID_PHONE), markup(PHONE))
+    assert data["variant"] == "Б" and data["variant_signal"] == "RTK Next"
+    assert data["profile"] == "RTK Next" and data["layout_status"] == "matched"
+    assert [row["block"] for row in data["observed"]] == ["header", "footer"]
+    assert all(row["tracking_confirmed"] for row in data["observed"])
+    wrong, _ = check(RTK, markup(PHONE), markup(INVALID_PHONE), fail=True)
+    assert wrong["layout_status"] == "mismatch"
+    missing, _ = check(RTK, markup(INVALID_PHONE), markup(PHONE).split("<footer>")[0], fail=True)
+    assert missing["missing_blocks"] == ["footer"]
+
+
+@pytest.mark.parametrize("url", [RTK, RTK + "moskva"])
+def test_rtk_home_profile_is_required_and_sheet_order_is_irrelevant(url):
+    directory = source("rtk-home.ru", " - 2")
+    directory["rules"].reverse()
+    assert layout_numbers(directory, url, "WordPress", {}) == (PHONE,)
+    assert layout_numbers(directory, url, "RTK Next", {}) == (INVALID_PHONE,)
+    with pytest.raises(Incomplete):
+        layout_numbers(directory, url, "unknown", {})
+    directory["rules"][0]["geo"] = ""
+    with pytest.raises(Incomplete):
+        layout_numbers(directory, url, "RTK Next", {})
+
+
+@pytest.mark.parametrize("url", [url for url in RTK_LAYOUT if "rtk-ru.online" in url])
+def test_rtk_online_remains_a(url):
+    assert layout_numbers(source("rtk-ru.online"), url, "RTK Next", {}) == (PHONE,)

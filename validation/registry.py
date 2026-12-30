@@ -1,16 +1,15 @@
 """Three negative cases per registered URL, split by version only where required."""
 import importlib
-from urllib.parse import urlsplit
 
 from playwright.sync_api import expect
 
 from config.brand_scope import available_brand_scopes
 from config.url_loader import build_site_configs_from_brand_scope
+from landing_checks.registry import page_identity
 from landing_checks.runtime import Case, Incomplete
 from landing_checks.visibility import center_in_view, obstruction
-from scenarios import beeline_next, rtk_next
-from ui_checks.config import CITIES
-from validation.beeline_ab import FIELDS, SITE_VERSIONS, ab_cases
+from scenarios import beeline_next, form_entries, rtk_next
+from validation.beeline_ab import FIELDS, ab_cases
 from validation.config import NEGATIVE, PHONE_TEST_VALUE, STREET
 
 
@@ -20,16 +19,15 @@ def registry_cases(scope):
     brand = importlib.import_module("scenarios." + scope)
     if brand.PHONE_TEST_VALUE != PHONE_TEST_VALUE:
         raise ValueError("Проверьте согласованный тестовый номер бренда")
-    result = ab_cases() if scope == "beeline" else []
-    for url, site in build_site_configs_from_brand_scope(scope=scope).items():
-        if not url.startswith("https://") or "checkaddress" not in site["_expected_form_types"]:
-            raise ValueError("Нет зарегистрированной формы проверки адреса")
-        parts = urlsplit(url)
-        if scope == "beeline" and parts.hostname in SITE_VERSIONS and parts.path in ("", "/"):
+    sites = build_site_configs_from_brand_scope(scope=scope)
+    result = ab_cases(sites) if scope == "beeline" else []
+    versioned = {case.url for case in result}
+    for url, site in sites.items():
+        if url in versioned:
             continue
-        city = parts.path.strip("/") or parts.hostname.split(".")[0]
-        region = CITIES.get(city, site.get("city_name", ""))
-        name = (parts.hostname + parts.path.rstrip("/")).replace("/", "-")
+        if "checkaddress" not in site["_expected_form_types"]:
+            raise ValueError("Нет зарегистрированной формы проверки адреса")
+        name, region = page_identity(url, site)
         for field in FIELDS:
             result.append(Case(f"registry-{scope}-{name}-{field}", scope, url, region,
                                "checkaddress", "auto", "partial" if field == "phone" else "missing",
@@ -45,7 +43,16 @@ def street_query(page, case):
 
 
 def dismiss_overlays(page):
-    for selector in ("[data-testid=mts-city-selector-accept], #yesButton",
+    if page.get_by_test_id("rtk-root").count():
+        # Wait for hydration in active_widget before dismissing RTK dialogs.
+        return
+    if page.get_by_test_id("mts-address-street-input").count():
+        if page.locator('[data-testid=cookie-ok-button], [data-testid=mts-city-selector-accept]').evaluate_all(
+                "buttons => buttons.some(b => b.form && b.type === 'submit')"):
+            raise Incomplete("Кнопка баннера МТС связана с отправкой формы")
+        form_entries.dismiss_next_banners(page)
+        return
+    for selector in ("#yesButton",
                      ".popup-select-region__content-wrapper .popup__close"):
         button = page.locator(selector).filter(visible=True)
         if button.count() == 1 and not button.evaluate("e=>!!e.form"):

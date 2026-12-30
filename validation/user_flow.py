@@ -5,15 +5,11 @@ from urllib.parse import parse_qs, urlsplit
 from landing_checks.guard import CF7_FEEDBACK, CF7_SCHEMA, CREATE
 from landing_checks.runtime import Incomplete
 from scenarios.beeline import PHONE_TEST_VALUE
-from validation.config import cases
 
 
 def test_number(case):
-    eligible = [c for group in ("missing_address", "phone") for c in cases(group)
-                if c.action in ("missing", "partial")]
-    if case.id.startswith(("ab-", "registry-")):
-        from validation.registry import registry_cases
-        eligible = registry_cases(case.scope)
+    from validation.registry import registry_cases
+    eligible = registry_cases(case.scope)
     if case not in eligible or not re.fullmatch(r"[0-9]{10}", PHONE_TEST_VALUE):
         raise Incomplete("Допустимы только зарегистрированные негативные сценарии")
     return PHONE_TEST_VALUE[:-1] if case.action == "partial" else PHONE_TEST_VALUE

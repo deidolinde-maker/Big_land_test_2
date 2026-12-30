@@ -1,12 +1,10 @@
 """Loopback fixtures for the three negative user journeys."""
 import pytest
 
-from landing_checks import run
 from landing_checks.run import plan
 from landing_checks.runtime import Incomplete, Unavailable
 from offline.test_landing_checks import FORM, local, server
-from validation.config import pilot_cases as cases
-from validation.flow import validate
+from offline.cf7_fixture import cases, validate
 from validation.negative import is_highlighted
 
 PARTIAL = next(c for c in cases("phone") if c.action == "partial")
@@ -20,10 +18,9 @@ def test_removing_red_border_does_not_count_as_highlight():
     assert not is_highlighted(normal, error)
 
 
-def test_focused_selection(monkeypatch):
-    monkeypatch.setattr(run, "cases", cases)
-    (_, _, selected), = plan("validation", "negative")
-    assert sorted(c.id for c in selected) == sorted(c.id for c in [*MISSING, PARTIAL])
+@pytest.mark.parametrize("group", ["negative", "user"])
+def test_retired_groups_do_not_select_live_cases(group):
+    assert not list(plan("validation", group))
 
 
 def lookup_fixture(page, field, payload, status=200):

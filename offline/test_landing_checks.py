@@ -14,8 +14,8 @@ from landing_checks.runtime import Incomplete
 from ui_checks.config import phones, WP, REGIONAL
 from ui_checks.links import check_links, compare
 from ui_checks.reference import normalize, parse, reference
-from validation.config import pilot_cases as cases, PHONE, INVALID_PHONE
-from validation.flow import validate
+from validation.config import PHONE, INVALID_PHONE
+from offline.cf7_fixture import cases, validate
 
 
 @pytest.fixture(scope="module")
@@ -311,8 +311,7 @@ def test_child_reports_blocked_request_without_private_data(tmp_path, server):
     probe.write_text(
         "from dataclasses import replace\n"
         "from landing_checks.runtime import run_case, apply_blocking_profile, collect\n"
-        "from validation.config import pilot_cases as cases\n"
-        "from validation.flow import validate\n"
+        "from offline.cf7_fixture import cases, validate\n"
         f"case = replace(cases('phone')[2], url={url!r})\n"
         "def pytest_generate_tests(metafunc): collect(metafunc, [case])\n"
         "def test_probe(case_id, run_case):\n"

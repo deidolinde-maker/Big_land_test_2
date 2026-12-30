@@ -1,4 +1,4 @@
-"""Phone templates and non-submitting overlays observed in the desktop pilot."""
+"""Phone templates and non-submitting overlays for the desktop phone suite."""
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 
@@ -44,3 +44,21 @@ def test_late_overlay_closed_before_trial_without_phone_click(page, monkeypatch,
     result = links.current(page, "WordPress", {"header": PHONE})
     assert result[0]["ui_ok"] and not page.evaluate("window.called")
     assert not page.locator("#" + outer).is_visible()
+
+
+@pytest.mark.parametrize("profile,link,control", [
+    ("GPON Next", "mts-header-phone", "mts-city-selector-accept"),
+    ("GPON Next", "mts-header-phone", "cookie-ok-button"),
+    ("RTK Next", "rtk-phone-connect", "rtk-city-yes"),
+    ("RTK Next", "rtk-phone-connect", "rtk-cookie-accept"),
+])
+def test_next_dialog_during_tracking(page, monkeypatch, profile, link, control):
+    monkeypatch.setattr(links, "TRACKING_WAIT_MS", 100)
+    page.set_content(f"""<header><a data-testid="{link}" href="tel:{PHONE}"
+        onclick="window.called=true;return false">{PHONE}</a></header>
+        <aside hidden style="position:fixed;inset:0;background:white">
+        <button data-testid="{control}" type=button onclick="this.parentNode.hidden=true">Принять</button>
+        </aside><script>setTimeout(()=>document.querySelector('aside').hidden=false,20)</script>""")
+    result = links.current(page, profile, {"header": PHONE})
+    assert result[0]["ui_ok"] and not page.evaluate("window.called")
+    assert not page.locator("aside").is_visible()

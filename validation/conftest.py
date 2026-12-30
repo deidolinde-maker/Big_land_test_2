@@ -1,5 +1,4 @@
-from landing_checks.runtime import apply_blocking_profile, collect, run_case
-from validation.config import cases
+from landing_checks.runtime import apply_blocking_profile, collect
 
 
 def pytest_addoption(parser):
@@ -21,5 +20,3 @@ def pytest_generate_tests(metafunc):
     if metafunc.function.__name__ == "test_beeline_ab":
         from validation.beeline_ab import ab_cases
         collect(metafunc, ab_cases())
-        return
-    collect(metafunc, cases(metafunc.function.__name__[5:]))

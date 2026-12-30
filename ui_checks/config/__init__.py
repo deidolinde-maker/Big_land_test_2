@@ -2,6 +2,7 @@ from urllib.parse import urlsplit
 
 from config.brand_scope import available_brand_scopes
 from config.url_loader import build_site_configs_from_brand_scope
+from landing_checks.registry import page_identity
 from landing_checks.runtime import Case
 
 WP = "https://beeline-ru.online/"
@@ -12,8 +13,6 @@ PHONE_EXCLUDED_HOSTS = {"mega-premium.ru"}
 
 TEMPORARY_LAYOUT_NUMBERS = {}
 
-CITIES = {"moskva": "Москва", "sankt-peterburg": "Санкт-Петербург", "barnaul": "Барнаул",
-          "samara": "Самара", "vladimir": "Владимир", "birobidzhan": "Биробиджан"}
 # Observed on 2026-12-23. Keys are domains, never phone numbers or sheet rows.
 # Signal, explicit site value -> sheet variant, traffic, geography.
 VARIANTS = {
@@ -26,15 +25,18 @@ VARIANTS = {
 }
 # Direct traffic approved for these registry entries only.
 BEELINE_AB = {WP, REGIONAL, "https://moskva.beeline-ru.online/", "https://barnaul.beeline-ru.online/"}
+# Direct visits, confirmed by QA. The engine is identified from the same HTML
+# as the connection links, independently of the numbers and the sheet row order.
+RTK_HOME_VARIANTS = {"WordPress": "А", "RTK Next": "Б"}
 RTK_LAYOUT = {
-    "https://rtk-home.ru/": "- 2",
-    "https://rtk-home.ru/moskva": "- 2",
-    "https://rtk-ru.online/": "",
-    "https://moskva.rtk-ru.online/": "",
-    "https://vladimir.rtk-ru.online/": "",
-    "https://birobidzhan.rtk-ru.online/": "",
+    "https://rtk-home.ru/": (RTK_HOME_VARIANTS, "- 2"),
+    "https://rtk-home.ru/moskva": (RTK_HOME_VARIANTS, "- 2"),
+    "https://rtk-ru.online/": (None, ""),
+    "https://moskva.rtk-ru.online/": (None, ""),
+    "https://vladimir.rtk-ru.online/": (None, ""),
+    "https://birobidzhan.rtk-ru.online/": (None, ""),
 }
-# The WordPress row is unlabelled. Keep the literal qualifier on rtk-home.ru.
+# The online-beeline.ru WordPress row is unlabelled.
 RULE_BINDINGS = {
     ("https://online-beeline.ru/", "WordPress"): ("", "контекст", ""),
     ("https://online-beeline.ru/", "Next"): ("Б", "контекст", ""),
@@ -49,9 +51,7 @@ def phones(scope=None):
             parts = urlsplit(url)
             if parts.hostname in PHONE_EXCLUDED_HOSTS:
                 continue
-            slug = parts.path.strip("/") or parts.hostname.split(".")[0]
-            region = CITIES.get(slug, site.get("city_name", ""))
-            key = (parts.hostname + parts.path.rstrip("/")).replace("/", "-")
+            key, region = page_identity(url, site)
             block = "footer" if brand == "t2" else "header"
             result.append(Case(f"{brand}-{key}-phone", brand, url, region, block, "auto",
                                "number", "Исходные текст и tel совпадают с эталоном, текущая ссылка соответствует тексту"))

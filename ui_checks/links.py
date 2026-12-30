@@ -6,7 +6,7 @@ from playwright.sync_api import TimeoutError as PlaywrightTimeout, expect
 
 from landing_checks.runtime import Incomplete
 from landing_checks.visibility import center_in_view, obstruction
-from scenarios import beeline_next, rtk_next
+from scenarios import beeline_next, form_entries, rtk_next
 from ui_checks.config import REGIONAL
 from ui_checks.reference import layout_numbers, normalize
 from ui_checks.variants import signals
@@ -221,6 +221,11 @@ def current(page, profile, baseline=None):
         expect(links.first).to_be_visible(timeout=7000)
     # Re-resolve after load. The tracker may replace the whole anchor.
     page.wait_for_timeout(TRACKING_WAIT_MS if baseline is not None else 1200)
+    # Next dialogs can first appear after hydration, during the tracking wait.
+    if profile == "RTK Next":
+        rtk_next.banners(page)
+    elif profile == "GPON Next":
+        form_entries.dismiss_next_banners(page)
     # The region selector can appear after load. Close only its own control.
     close = page.locator("#popup-select-region:visible button#yesButton.popup__close:visible")
     if close.count() == 1 and close.evaluate("el => !el.form"):
@@ -266,9 +271,7 @@ def check_links(page, response, case, guard, data, directory):
     data["primary_block"] = primary
     host = urlsplit(case.url).hostname
     markers = signals(page, case.url, host, raw)
-    if profile == "RTK Next":
-        rtk_next.banners(page)
-    else:
+    if profile not in ("RTK Next", "GPON Next"):
         beeline_next.banners(page)
     if case.action == "region":
         data["stage"] = "region"
@@ -321,7 +324,7 @@ def check_links(page, response, case, guard, data, directory):
         data["load_complete"] = False
     data["observed"] = current(page, profile, baseline)
     required = {primary}
-    if data.get("layout_policy") == "rtk_original_a":
+    if data.get("layout_policy") in ("rtk_by_profile", "rtk_original_a"):
         required.update(baseline)
     data["missing_blocks"] = sorted(required - {row["block"] for row in data["observed"]})
     for row in data["observed"]:

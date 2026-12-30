@@ -3,20 +3,18 @@ from dataclasses import replace
 
 import pytest
 
-from landing_checks import run
 from landing_checks.run import plan
 from landing_checks.runtime import Incomplete
 from offline.test_landing_checks import FORM, server
 from scenarios.beeline import PHONE_TEST_VALUE
 from validation import user_flow
-from validation.config import pilot_cases as cases
-from validation.flow import validate
+from validation.registry import registry_cases
+from offline.cf7_fixture import cases, validate
 
 
-def test_user_scope(monkeypatch):
-    monkeypatch.setattr(run, "cases", cases)
-    monkeypatch.setattr(user_flow, "cases", cases)
-    (_, _, selected), = plan("validation", "user")
+def test_user_scope():
+    selected = [c for _, _, batch in plan("validation", "registry") for c in batch
+                if c.url == "https://beeline-ru.pro/"]
     assert sorted((x.action, x.field) for x in selected) == [
         ("missing", "house"), ("missing", "street"), ("partial", "phone")]
     for case in selected:
@@ -32,8 +30,7 @@ def test_user_scope(monkeypatch):
     ("invalid", None), ("sent", AssertionError), ("spam", Incomplete),
     ("invalid_silent", AssertionError), ("invalid_first_error", None),
 ])
-def test_real_loopback_feedback(browser, server, status, exc, monkeypatch):
-    monkeypatch.setattr(user_flow, "cases", cases)
+def test_real_loopback_feedback(browser, server, status, exc):
     url, received = server
     received.clear()
     context = browser.new_context()
@@ -61,7 +58,7 @@ def test_real_loopback_feedback(browser, server, status, exc, monkeypatch):
                 }
             };
         }""", status)
-        case = next(x for x in cases("phone") if x.action == "partial")
+        case = next(c for c in registry_cases("beeline") if c.action == "partial")
         data = {"user_flow": True}
         if exc:
             with pytest.raises(exc):

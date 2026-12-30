@@ -98,8 +98,16 @@ def select_rule(source, host, profile, data, bindings=RULE_BINDINGS, url=None, s
     domain = rules[0].domain
     binding = bindings.get((url, profile), bindings.get((host, profile), bindings.get((domain, profile))))
     if url in RTK_LAYOUT:
-        binding = ("А", "разные источники", RTK_LAYOUT[url])
-        data["layout_policy"] = "rtk_original_a"
+        variants, qualifier = RTK_LAYOUT[url]
+        data["layout_policy"] = "rtk_by_profile" if variants else "rtk_original_a"
+        if variants:
+            if profile not in variants:
+                raise Incomplete("Нет эталона: неизвестный профиль Ростелекома")
+            variant = variants[profile]
+            data.update(variant_source="profile", variant_signal=profile, variant=variant)
+        else:
+            variant = "А"
+        binding = (variant, "разные источники", qualifier)
     if binding is None and domain == variant_domain(host):
         binding = binding_for(domain, signals, data)
     if binding is None:

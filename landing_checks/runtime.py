@@ -56,21 +56,15 @@ def run_case(browser, browser_context_args, pytestconfig):
         if environment != ("local" if local else "prod") or pytestconfig.getoption("--brand-scope") != case.scope:
             pytest.fail("Проверьте LANDING_ENV и --brand-scope текущего реестра", pytrace=False)
         args = {k: v for k, v in browser_context_args.items() if not k.startswith("record_video")}
-        user_flow = pytestconfig.getoption("--user-flow", default=False)
-        if user_flow:
-            from validation.user_flow import Observation, test_number
-            test_number(case)  # Validate the scope before opening a real page.
-            context = browser.new_context(**args)
-            guard = Observation(context, case.url)
-        else:
-            context = browser.new_context(**dict(args, service_workers="block"))
-            guard = Guard(context, case.url)
+        # Only UI links and loopback fixtures use this runner. Always block writes.
+        context = browser.new_context(**dict(args, service_workers="block"))
+        guard = Guard(context, case.url)
         page = context.new_page()
         page.set_default_timeout(7000)
         data = dict(case_id=case.id, build=os.getenv("BUILD_NUMBER", "local"), environment=environment,
                     brand=case.scope, url=case.url, region=case.region, form=case.form,
                     profile=case.profile, action=case.action, field=case.field, expected=case.expected,
-                    stage="navigation", user_flow=user_flow)
+                    stage="navigation", user_flow=False)
         outcome = "ok"
         try:
             response = page.goto(case.url, wait_until="domcontentloaded", timeout=30000)
@@ -101,11 +95,7 @@ def run_case(browser, browser_context_args, pytestconfig):
                         attempt_details=guard.attempt_details,
                         blocked_collect=guard.blocked_collect,
                         attempted_post=any(e["method"] == "POST" for e in guard.events))
-            if user_flow:
-                if guard.unexpected_submission():
-                    outcome = "behavior"
-                    data["reason"] = "Неожиданный запрос или повторная отправка формы"
-            elif guard.events:
+            if guard.events:
                 if "client_blocked" in data:
                     data["client_blocked"] = False
                 outcome = "behavior"

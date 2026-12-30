@@ -16,11 +16,14 @@ SITE_VERSIONS = {**dict.fromkeys(CONFIRMED, VERSIONS), **dict.fromkeys(WP_ONLY, 
 FIELDS = ("street", "house", "phone")
 
 
-def ab_cases():
-    sites = build_site_configs_from_brand_scope(scope="beeline")
+def ab_cases(sites=None):
+    if sites is None:
+        sites = build_site_configs_from_brand_scope(scope="beeline")
     result = []
     for host, versions in SITE_VERSIONS.items():
         url = "https://" + host + "/"
+        if url not in sites:
+            continue
         if "checkaddress" not in sites[url]["_expected_form_types"]:
             raise ValueError("Нет адресной формы в реестре Билайна")
         for version in versions:

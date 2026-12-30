@@ -9,14 +9,13 @@ import sys
 from xml.etree import ElementTree as ET
 
 from config.brand_scope import available_brand_scopes
-from validation.config import RULES, cases
 from ui_checks.config import phones
 from ui_checks.reference import snapshot
 
 
 def plan(suite, group):
     if suite == "validation":
-        if group == "registry":
+        if group in ("registry", "all"):
             from validation.registry import registry_cases
             for scope in available_brand_scopes():
                 yield scope, "validation/suite/test_registry.py", registry_cases(scope)
@@ -24,13 +23,8 @@ def plan(suite, group):
         if group == "beeline-ab":
             from validation.beeline_ab import ab_cases
             yield "beeline", "validation/ab/test_beeline_ab.py", ab_cases()
-            return
-        selected = [c for key in RULES for c in cases(key)]
-        if group in ("negative", "user"):
-            selected = [c for c in selected if c.action in ("missing", "partial")]
-        yield "beeline", "validation/tests", selected
         return
-    if group in ("all", "phones"):
+    if suite == "ui_checks" and group in ("all", "phones"):
         for scope in available_brand_scopes():
             yield scope, "ui_checks/tests/test_phone_links.py", phones(scope)
 
@@ -53,41 +47,49 @@ def main():
     parser.add_argument("suite", choices=("validation", "ui_checks"))
     parser.add_argument("--group", default="all")
     parser.add_argument("--ab-attempts", type=int, choices=range(1, 13), default=6)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--list", action="store_true", help="Показать план без сетевых запросов")
     args = parser.parse_args()
-    allowed = ("negative", "user", "beeline-ab", "registry") if args.suite == "validation" else ("phones",)
-    if args.group not in ("all", *allowed):
-        parser.error("Unsupported group for this suite")
-    if os.environ.get("LANDING_ENV") != "prod":
-        parser.error("LANDING_ENV=prod required for the registered URLs")
+    groups = {"validation": ("registry", "beeline-ab"), "ui_checks": ("phones",)}
+    if args.group == "all":
+        args.group = groups[args.suite][0]
+    if args.group not in groups[args.suite]:
+        parser.error("Допустимые группы: " + ", ".join(groups[args.suite]))
     runs = list(plan(args.suite, args.group))
+    selected_cases = [case for _, _, batch in runs for case in batch]
+    if not runs or any(not batch for _, _, batch in runs):
+        parser.error("Пустая группа проверок")
+    keys = {(c.url.rstrip("/"), c.profile, c.action, c.field) for c in selected_cases}
+    if len(keys) != len(selected_cases) or len({c.id for c in selected_cases}) != len(selected_cases):
+        parser.error("Повтор проверки в плане")
+    if args.list:
+        for scope, _, batch in runs:
+            for case in batch:
+                print(scope, case.url, case.profile, case.action, case.field)
+        print(f"{args.group}: {len({c.url for c in selected_cases})} URL, {len(selected_cases)} проверок")
+        return 0
+    if not args.output or os.environ.get("LANDING_ENV") != "prod":
+        parser.error("Для запуска требуются --output и LANDING_ENV=prod")
     errors = []
     args.output.mkdir(parents=True, exist_ok=False)
     with TemporaryDirectory() as private:
         env = dict(os.environ)
         if args.suite == "ui_checks":
             source = Path(private) / "sheet.json"
-            source.write_text(json.dumps(snapshot(phones())), encoding="utf-8")
+            source.write_text(json.dumps(snapshot(selected_cases)), encoding="utf-8")
             env["LANDING_SNAPSHOT"] = str(source)
         for scope, target, selected in runs:
-            if not selected:
-                errors.append(f"{scope}/{target}: пустая группа")
-                continue
             folder = args.output / f"{scope}-{Path(target).stem}"
             folder.mkdir()
             xml = folder / "junit.xml"
+            timeout = 60 * args.ab_attempts + 90 if args.suite == "validation" else 100
             cmd = [sys.executable, "-m", "pytest", target, "--browser=chromium",
-                   "--brand-scope=" + scope, "--timeout=100", "--tb=no", "-q",
+                   "--brand-scope=" + scope, f"--timeout={timeout}", "--tb=no", "-q",
                    "--junitxml=" + str(xml), "--alluredir=" + str(folder / "allure")]
-            if args.group in ("negative", "user"):
-                cmd.extend(["-k", " or ".join(case.id for case in selected)])
-            if args.group == "registry":
-                cmd.append("--registry-validation")
-            if args.group in ("registry", "beeline-ab"):
-                cmd[cmd.index("--timeout=100")] = f"--timeout={60 * args.ab_attempts + 90}"
-                cmd.extend(["--ab-attempts", str(args.ab_attempts)])
-            if args.group in ("user", "beeline-ab", "registry"):
-                cmd.append("--user-flow")
+            if args.suite == "validation":
+                if args.group == "registry":
+                    cmd.append("--registry-validation")
+                cmd.extend(["--ab-attempts", str(args.ab_attempts), "--user-flow"])
             status = subprocess.run(cmd, env=env).returncode
             try:
                 complete = coverage(xml, [case.id for case in selected])
@@ -101,7 +103,7 @@ def main():
                 errors.append(f"{scope}/{target}: есть ошибки")
     for error in errors:
         print(error)
-    return int(bool(errors) or not runs)
+    return int(bool(errors))
 
 
 if __name__ == "__main__":
