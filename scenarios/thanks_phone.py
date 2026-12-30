@@ -89,7 +89,8 @@ def current_application(page, scope, started, primary, service=None, fresh=True)
     segment = seed.get("segment")
     house = {"rtk": "private_house", "beeline": "private_house", "mts_gpon_ab": "house"}.get(scope)
     require(segment == "apartment" or (house and segment == house), "unexpected_service")
-    if service:
+    # mts-home.online always seeds "apartment". Its Place is checked on the POST.
+    if service and scope != "mts":
         require((segment == "apartment") == (service == "В квартиру"), "different_service")
     require(seed.get("linked") and (not fresh or seed.get("prior") == 0), "not_fresh_linked_application")
     return seed["id"]
@@ -203,7 +204,7 @@ def save_once(page, button, endpoint, application, primary, reserve, report):
             raise CheckError(blocked[0])
 
 
-def check(page, scope, test_phone, started, *, url=None, service=None, receipt=None):
+def check(page, scope, test_phone, started, *, url=None, service=None, receipt=None, mts_places=None):
     """Run on the actual confirmation page. Never navigate or request another order."""
     report = {"status": "failed", "step": "configuration"}
     try:
@@ -211,6 +212,12 @@ def check(page, scope, test_phone, started, *, url=None, service=None, receipt=N
         require(primary and reserve and primary != reserve, "invalid_test_phones")
         url = url or "https://" + urlsplit(page.url).netloc + "/"
         require(scope in BRANDS and url in load_brand_scope_urls(scope), "unregistered_landing")
+        if scope == "mts" and service:
+            report["step"] = "application"
+            require(service in ("В квартиру", "В частный дом"), "unexpected_service")
+            require(mts_places and len(mts_places) == 1 and len(mts_places[0]) == 1,
+                    "unconfirmed_place")
+            require(mts_places[0][0] == service, "different_service")
         host = urlsplit(url).netloc
         root = "https://" + host + "/"
         report["step"] = "thanks"

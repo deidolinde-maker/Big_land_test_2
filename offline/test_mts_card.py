@@ -59,6 +59,20 @@ def test_incomplete_phone_and_duplicate_payload(card):
     assert page.evaluate("clicks") == 0
 
 
+def test_duplicate_place_blocks_card_before_click(card):
+    page, form, button, selected = card
+    form.evaluate("""f => {
+        const second = document.createElement('input');
+        second.type = 'hidden';
+        second.name = 'Place';
+        second.value = 'В частный дом';
+        f.append(second);
+    }""")
+    assert mts._card_issue(button, selected) == "Place"
+    assert not mts.submit_with_confirmation(page, form, "connection", card=selected)
+    assert page.evaluate("clicks") == 0
+
+
 def test_persistent_address_error_or_late_reset_blocks_click(card, monkeypatch):
     page, form, button, selected = card
     form.locator("[name=AddresStreet]").fill("")

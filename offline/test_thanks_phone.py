@@ -292,6 +292,51 @@ def test_private_house_is_bound_to_the_chosen_service(local, scope, segment):
     assert len(requests) == 1
 
 
+@pytest.mark.parametrize("service,places,reason", [
+    ("В частный дом", [["В частный дом"]], None),
+    ("В квартиру", [["В квартиру"]], None),
+    ("В частный дом", [["В квартиру"]], "different_service"),
+    ("В квартиру", [["В частный дом"]], "different_service"),
+    ("В частный дом", [], "unconfirmed_place"),
+    ("В частный дом", [[]], "unconfirmed_place"),
+    ("В частный дом", [["В частный дом", "В квартиру"]], "unconfirmed_place"),
+    ("В частный дом", [["В частный дом"], ["В частный дом"]], "unconfirmed_place"),
+])
+def test_mts_place_is_taken_from_this_submit_not_apartment_seed(local, service, places, reason):
+    from scenarios import mts
+
+    page, requests = local("mts")
+    url = FIXTURES["mts"][0]
+    run = form_results.FormResults(mts, page, {"base_url": url, "_brand_scope": "mts"})
+    token = form_results._current.set(run)
+    try:
+        run.begin("connection", "connection_card#1", service)
+        assert form_results.start_submit() == 1
+        with mts.capture_mts_places(page, service) as posts:
+            page.evaluate("""async submissions => {
+                for (const places of submissions) {
+                    const data = new FormData();
+                    data.append('_wpcf7', 'fixture');
+                    for (const place of places) data.append('Place', place);
+                    await fetch('/wp-admin/admin-ajax.php', {method:'POST', body:data});
+                }
+                const key = 'mts_thanks_phone_seed_v1';
+                const seed = JSON.parse(localStorage.getItem(key));
+                localStorage.setItem(key, JSON.stringify({...seed, ts:Date.now()}));
+            }""", places)
+        assert posts == places
+        form_results.submit_confirmed(PRIMARY, mts_places=posts)
+    finally:
+        form_results._current.reset(token)
+    result = run.events[-1]["reserve_phone"]
+    updates = [url for url in requests if url.endswith("/thanks-phone/accept")]
+    if reason:
+        assert result == {"status": "failed", "step": "application", "reason": reason}
+        assert run.pending and not updates
+    else:
+        assert result["status"] == "passed" and len(updates) == 1 and not run.pending
+
+
 def test_each_home_application_has_its_own_result_and_failure_survives(local):
     from scenarios import rtk
 

@@ -273,7 +273,7 @@ def start_submit():
     return 2
 
 
-def submit_confirmed(test_phone):
+def submit_confirmed(test_phone, *, mts_places=None):
     event("confirmed", "submit")
     run = _current.get()
     if run is None or run.reserve_started is None:
@@ -281,7 +281,8 @@ def submit_confirmed(test_phone):
     started, run.reserve_started = run.reserve_started, None
     result = thanks_phone.check(run.page, run.scope, test_phone, started,
                                 url=run.info["url"], service=run.service,
-                                receipt=run.order.receipt if run.order else None)
+                                receipt=run.order.receipt if run.order else None,
+                                mts_places=mts_places)
     run.events[-1]["reserve_phone"] = result
     # Keep the old summary for consumers, with failures taking priority.
     priority = {"failed": 3, "incomplete": 2, "passed": 1, "skipped": 0}

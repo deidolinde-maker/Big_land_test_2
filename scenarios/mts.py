@@ -14,6 +14,9 @@ import sys
 import json
 from urllib.parse import quote, urlsplit, urlunsplit
 from dataclasses import dataclass
+from contextlib import contextmanager
+from email.parser import BytesParser
+from email.policy import default
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 from site_configs import select_site_configs
@@ -1834,6 +1837,37 @@ class CardSelection:
     house: str = ""
 
 
+@contextmanager
+def capture_mts_places(page, service):
+    """Observe only the current CF7 submit. Never retain the phone or address."""
+    posts = []
+    if service not in ("В квартиру", "В частный дом"):
+        yield posts
+        return
+    origin = urlsplit(page.url)
+
+    def observe(request):
+        url = urlsplit(request.url)
+        if (request.method != "POST" or (url.scheme, url.netloc) != (origin.scheme, origin.netloc)
+                or not (url.path == "/wp-admin/admin-ajax.php" or _is_cf7_feedback_url(url.path))):
+            return
+        content_type = request.headers.get("content-type", "")
+        body = request.post_data_buffer or b""
+        message = BytesParser(policy=default).parsebytes(
+            b"Content-Type: " + content_type.encode() + b"\r\n\r\n" + body)
+        fields = [(part.get_param("name", header="content-disposition"), part)
+                  for part in message.iter_parts()]
+        if any(name == "_wpcf7" for name, _ in fields):
+            posts.append([part.get_payload(decode=True).decode("utf-8", "replace")
+                          for name, part in fields if name == "Place"])
+
+    page.on("request", observe)
+    try:
+        yield posts
+    finally:
+        page.remove_listener("request", observe)
+
+
 def _card_issue(submit, card: CardSelection) -> str:
     """Validate the visible controls and the actual payload of this button's form."""
     if not card.street or not card.house:
@@ -1850,7 +1884,7 @@ def _card_issue(submit, card: CardSelection) -> str:
                 if (![phone, '7' + phone].includes(values[0].replace(/\D/g, ''))) return name;
             } else if (values[0].trim() !== value) return name;
         }
-        if (service && data.get('Place') !== service) return 'Place';
+        if (service && (data.getAll('Place').length !== 1 || data.get('Place') !== service)) return 'Place';
         return '';
     }""", [card.street, card.house, PHONE_TEST_VALUE, card.service], timeout=3000)
 
@@ -3010,14 +3044,15 @@ def _run_popup_cycle(page: Page, buttons: list, base_url: str,
             if REALLY_SUBMIT:
                 return_url_before_submit = page.url or base_url
                 attempts = results.start_submit()
-                ok = submit_with_confirmation(
-                    page, container, form_type,
-                    timeout_ms=SUBMIT_CONFIRM_TIMEOUT_MS, attempts=attempts, card=card
-                )
+                with capture_mts_places(page, service_value) as posts:
+                    ok = submit_with_confirmation(
+                        page, container, form_type,
+                        timeout_ms=SUBMIT_CONFIRM_TIMEOUT_MS, attempts=attempts, card=card
+                    )
                 if ok:
                     print(f"  [{label}] ✅ Заявка принята ({service_label})")
                     tested_trigger_kinds.add(trigger_kind)
-                    results.submit_confirmed(PHONE_TEST_VALUE)
+                    results.submit_confirmed(PHONE_TEST_VALUE, mts_places=posts)
                     thanks_ok, thanks_reason = verify_thanks_close_and_return(
                         page,
                         return_url_before_submit,
