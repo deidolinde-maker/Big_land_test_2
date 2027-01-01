@@ -1313,7 +1313,10 @@ def _extract_cf7_feedback_status(response) -> str:
         payload = response.json()
     except Exception:
         return ""
+    return _cf7_payload_status(payload)
 
+
+def _cf7_payload_status(payload) -> str:
     status = ""
     if isinstance(payload, dict):
         status = str(payload.get("status") or "").strip().lower()
@@ -2377,11 +2380,52 @@ def find_submit(container, form_type: str):
     return None
 
 
+_CF7_REJECTIONS = {"mail_failed", "validation_failed", "acceptance_missing", "spam", "aborted", "payment_required"}
+_CF7_REDIRECT_GRACE_MS = 5_000
+
+
+def _address_feedback(response, form_id):
+    """Only return safe categories. CF7 response text can contain customer data."""
+    try:
+        body = response.body().strip()
+    except PlaywrightError:
+        return "body_unavailable"
+    if not body:
+        return "empty_response"
+    if body in (b"0", b"-1"):
+        return "ajax_rejected"
+    if body.startswith(b"<"):
+        return "html_response"
+    try:
+        payload = json.loads(body)
+    except ValueError:
+        return "invalid_json"
+    if not isinstance(payload, dict):
+        return "missing_status"
+    data = payload.get("data")
+    for item in (payload, data):
+        if isinstance(item, dict) and "contact_form_id" in item and str(item["contact_form_id"]) != form_id:
+            return "form_mismatch"
+    status = _cf7_payload_status(payload)
+    if status in _CF7_REJECTIONS:
+        return status
+    if payload.get("success") is False or status in {"error", "failed", "failure"}:
+        return "ajax_rejected"
+    if status == "mail_sent":
+        return status
+    return "unknown_feedback" if status else "missing_status"
+
+
 def _submit_cf7_address(page, button, form_id, timeout_ms):
     """One click. Observe the current form only, even if its AJAX response arrives late."""
     origin = urlsplit(page.url)[:2]
     posts = []
-    finished = set()
+    finished = {}
+    feedback = {}
+
+    def is_thanks(url):
+        target = urlsplit(url)
+        return target[:2] == origin and target.path.rstrip("/").lower() in SUCCESS_URL_MARKERS
 
     def observe(req):
         url = urlsplit(req.url)
@@ -2392,7 +2436,14 @@ def _submit_cf7_address(page, button, form_id, timeout_ms):
 
     def finish(req):
         if req in posts:
-            finished.add(req)
+            finished[req] = time.monotonic()
+            # Read while the original document is still available, before Thanks replaces it.
+            try:
+                response = req.response()
+                if response and response.ok:
+                    feedback[req] = _address_feedback(response, form_id)
+            except PlaywrightError:
+                pass
 
     def fail(reason):
         results.stage(reason)
@@ -2405,18 +2456,21 @@ def _submit_cf7_address(page, button, form_id, timeout_ms):
     page.on("requestfinished", finish)
     page.on("requestfailed", finish)
     try:
+        started = time.monotonic()
         button.click(timeout=5000)
-        confirmed = wait_for_success_url(page, timeout_ms=timeout_ms)
-        # The normal deadline can expire while CF7 is still processing the one POST.
-        # Allow this request to finish and redirect, without another click or reload.
-        if not confirmed and len(posts) == 1 and posts[0] not in finished:
-            try:
-                page.wait_for_url(lambda url: urlsplit(url)[:2] == origin and _is_success_url(url),
-                                  wait_until="commit", timeout=5000)
-                confirmed = True
-            except PlaywrightError:
-                pass
-        if confirmed:
+        wait_for_success_url(page, timeout_ms=timeout_ms)
+        # A completed POST is not the end of the JS redirect. Give a late response
+        # up to five seconds to navigate, without another click or a forced goto.
+        if not is_thanks(page.url) and len(posts) == 1:
+            req = posts[0]
+            now = time.monotonic()
+            remaining_ms = _CF7_REDIRECT_GRACE_MS - int((now - finished.get(req, now)) * 1000)
+            if remaining_ms > 0 and feedback.get(req) not in _CF7_REJECTIONS:
+                try:
+                    page.wait_for_url(is_thanks, wait_until="commit", timeout=remaining_ms)
+                except PlaywrightError:
+                    pass
+        if is_thanks(page.url):
             # The browser can commit navigation just before Playwright dispatches requestfinished.
             for _ in range(5):
                 if len(posts) != 1 or posts[0] in finished:
@@ -2426,7 +2480,6 @@ def _submit_cf7_address(page, button, form_id, timeout_ms):
             return fail("cf7_duplicate_post")
         if not posts:
             return fail("cf7_no_post")
-        thanks = confirmed and urlsplit(page.url)[:2] == origin and _is_success_url(page.url)
         req = posts[0]
         if req not in finished:
             return fail("cf7_feedback_timeout")
@@ -2437,15 +2490,31 @@ def _submit_cf7_address(page, button, form_id, timeout_ms):
             return fail("cf7_no_response")
         if not response.ok:
             return fail(f"cf7_http_{response.status}")
-        status = _extract_cf7_feedback_status(response)
-        if status in {"mail_failed", "validation_failed", "acceptance_missing", "spam", "aborted"}:
+        status = feedback.get(req)
+        if not status or status == "body_unavailable":
+            status = _address_feedback(response, form_id)
+        thanks = is_thanks(page.url)
+        transport = cf7_route(urlsplit(req.url))[0]
+        elapsed_ms = int((finished[req] - started) * 1000)
+        print(f"  [SUBMIT] CF7 checkaddress: {transport}, HTTP={response.status}, "
+              f"feedback={status}, response_ms={elapsed_ms}, thanks={thanks}")
+        # Never persist the response, the URL query, field values or arbitrary messages.
+        evidence = dict(transport=transport, http=response.status, feedback=status,
+                        response_ms=elapsed_ms, thanks=thanks, posts=len(posts))
+        if not thanks:
+            try:
+                state = button.evaluate("b => b.form?.dataset.status", timeout=500)
+                if state in ("sent", "failed", "invalid", "spam", "submitting", "aborted", "unaccepted"):
+                    evidence["form_state"] = state
+            except PlaywrightError:
+                pass
+        allure.attach(json.dumps(evidence), name="checkaddress-cf7", attachment_type=allure.attachment_type.JSON)
+        if status not in {"mail_sent", "body_unavailable"}:
             return fail("cf7_" + status)
         # A redirect may discard the response body. Never let it hide a known failure.
         if thanks:
             return True
-        if status == "mail_sent":
-            return fail("cf7_sent_without_thanks")
-        return fail("cf7_unknown_feedback")
+        return fail("cf7_sent_without_thanks" if status == "mail_sent" else "cf7_body_unavailable")
     finally:
         page.remove_listener("request", observe)
         page.remove_listener("requestfinished", finish)
@@ -2482,6 +2551,8 @@ def submit_with_confirmation(
         )
         if re.fullmatch(r"[0-9]+", form_id):
             return _submit_cf7_address(page, last_submit, form_id, timeout_ms)
+        results.stage("cf7_missing_form_id")
+        return False
 
     cf7_seen_statuses: list[str] = []
 

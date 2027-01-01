@@ -1,5 +1,6 @@
 """Hermetic DOM regression tests. No navigation, credentials or real submit."""
 import importlib
+import json
 from functools import partial
 from unittest.mock import Mock
 
@@ -55,6 +56,7 @@ def test_rtk_late_undecided_after_return(page, monkeypatch):
     ("ajax", "failure", False, "cf7_http_503"),
     ("ajax", "failure", True, "cf7_http_503"),
     ("ajax", "private arbitrary message", False, "cf7_unknown_feedback"),
+    ("ajax", "error", True, "cf7_ajax_rejected"),
     ("other", "mail_sent", True, "cf7_no_post"),
     ("schema", "mail_sent", False, "cf7_no_post"),
     ("foreign", "mail_sent", False, "cf7_no_post"),
@@ -93,6 +95,7 @@ def test_beeline_cf7_confirmation(page, monkeypatch, transport, status, redirect
         };
     }""", dict(endpoint=endpoint, redirect=redirect, duplicate=transport == "duplicate"))
     monkeypatch.setattr(beeline, "SUBMIT_CONFIRM_GRACE_MS", 0)
+    monkeypatch.setattr(beeline, "_CF7_REDIRECT_GRACE_MS", 250)
     stage = Mock()
     monkeypatch.setattr(beeline.results, "stage", stage)
     assert beeline.submit_with_confirmation(page, page.locator("form"), "checkaddress",
@@ -131,6 +134,86 @@ def test_beeline_cf7_late_response_no_second_click(page, monkeypatch):
     monkeypatch.setattr(beeline, "wait_for_success_url", at_deadline)
     assert beeline._submit_cf7_address(page, page.locator("button"), "430", 100)
     assert len(posts) == 1 and page.url.endswith("/thanks")
+
+
+@pytest.mark.parametrize("reply,expected", [
+    ("", "cf7_empty_response"),
+    ("0", "cf7_ajax_rejected"),
+    ("-1", "cf7_ajax_rejected"),
+    ("<html>private</html>", "cf7_html_response"),
+    ("not-json-private", "cf7_invalid_json"),
+    ('{"success":false,"data":{"message":"private"}}', "cf7_ajax_rejected"),
+    ('{"data":{"message":"private"}}', "cf7_missing_status"),
+    ('{"status":"mail_sent","contact_form_id":431}', "cf7_form_mismatch"),
+    ('{"status":"mail_sent"}', None),
+])
+def test_beeline_cf7_completed_post_at_deadline(page, monkeypatch, capsys, reply, expected):
+    from scenarios import beeline
+    posts = []
+    url = "https://beeline-ru.online/"
+    endpoint = "/wp-admin/admin-ajax.php?action=cf7_proxy_submit_transport&cf7_form_id=430&cf7_operation=feedback"
+
+    def respond(route):
+        if route.request.method == "POST":
+            posts.append(route.request.url)
+            return route.fulfill(status=200, body=reply, content_type="application/json")
+        route.fulfill(body=legacy("checkaddress"), content_type="text/html")
+
+    page.route("**/*", respond)
+    page.goto(url)
+    page.locator("input[type=tel]").fill(beeline.PHONE_TEST_VALUE)
+    page.evaluate("""endpoint => {
+        document.querySelector('form').onsubmit = async event => {
+            event.preventDefault();
+            await (await fetch(endpoint, {method:'POST'})).text();
+            window.done = true;
+        };
+    }""", endpoint)
+
+    def at_deadline(page, timeout_ms):
+        page.wait_for_function("window.done === true")
+        if expected is None:
+            page.evaluate("setTimeout(() => history.pushState({}, '', '/thanks'), 100)")
+        return False
+
+    monkeypatch.setattr(beeline, "wait_for_success_url", at_deadline)
+    monkeypatch.setattr(beeline, "_CF7_REDIRECT_GRACE_MS", 1000 if expected is None else 150)
+    attach = Mock()
+    monkeypatch.setattr(beeline.allure, "attach", attach)
+    stage = Mock()
+    monkeypatch.setattr(beeline.results, "stage", stage)
+    assert beeline._submit_cf7_address(page, page.locator("button"), "430", 100) is (expected is None)
+    assert posts == [url.rstrip("/") + endpoint]
+    attach.assert_called_once()
+    report = json.loads(attach.call_args.args[0])
+    assert report["transport"] == "ajax" and report["http"] == 200 and report["posts"] == 1
+    assert report["thanks"] is (expected is None)
+    assert report["response_ms"] >= 0
+    assert "private" not in str(report) and beeline.PHONE_TEST_VALUE not in str(report)
+    if expected:
+        stage.assert_called_once_with(expected)
+        assert page.url == url
+    else:
+        assert page.url == url + "thanks"
+        stage.assert_not_called()
+    assert "private" not in capsys.readouterr().out
+
+
+def test_beeline_cf7_missing_id_does_not_fall_back_to_generic_submit(page, monkeypatch):
+    from scenarios import beeline
+    url = "https://beeline-ru.online/"
+    page.route(url, lambda r: r.fulfill(body=legacy("checkaddress"), content_type="text/html"))
+    page.goto(url)
+    page.evaluate("""() => {
+        window.clicked = false;
+        document.querySelector('button').onclick = () => {window.clicked = true; return false};
+    }""")
+    assert page.evaluate("window.clicked") is False
+    stage = Mock()
+    monkeypatch.setattr(beeline.results, "stage", stage)
+    assert not beeline.submit_with_confirmation(page, page.locator("form"), "checkaddress", attempts=2)
+    assert not page.evaluate("window.clicked")
+    stage.assert_called_once_with("cf7_missing_form_id")
 
 
 @pytest.mark.parametrize("brand", available_brand_scopes())
